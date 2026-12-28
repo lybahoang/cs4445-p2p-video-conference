@@ -4,6 +4,7 @@ RoomController is the coordinator between the other layers:
 
     UI  ->  RoomController  ->  SignalingClient  (who is in the room?)
                             ->  PeerManager      (UDP connection to each peer)
+                            ->  PresenceService  (is each peer still there?)
 
 It never calls the UI directly. Instead, the UI passes in functions
 ("callbacks") that the controller calls when something changes.
@@ -12,10 +13,13 @@ import asyncio
 import re
 from typing import Callable
 
-from app.config import MAX_NAME_LENGTH, MAX_TITLE_LENGTH, ROOM_ID_PATTERN
+from app.config import (LEAVE_TIMEOUT, LEFTOVER_DELAY, LEFTOVER_RETRY_INTERVAL,
+                        MAX_NAME_LENGTH, MAX_TITLE_LENGTH, ROOM_ID_PATTERN)
 from app.models import (Member, PeerState, PeerStatus, Room,
                         SignalDescription)
 from app.network.peer_manager import PeerManager
+from app.protocol.packet_router import PacketRouter
+from app.services.presence_service import PresenceService
 from app.signaling.signaling_client import (MembersCallback, SignalingClient,
                                             SignalingError)
 
@@ -39,7 +43,7 @@ class AllConnectionsFailedError(Exception):
 
 
 class RoomController:
-    """Coordinates room actions for UC1 (Create) and UC2 (Join)."""
+    """Coordinates room actions for UC1 (Create), UC2 (Join) and UC3 (Leave)."""
 
     def __init__(
         self, signaling: SignalingClient, peer_manager: PeerManager
@@ -57,17 +61,31 @@ class RoomController:
         self.local_member: Member | None = None
         self._members: dict[int, Member] = {}         # by sender_id
         self._peer_states: dict[int, PeerState] = {}  # by sender_id
+        self._departed: set[int] = set()  # gone, but still listed on Firebase
+        self._on_members_change: MembersCallback | None = None
         self._on_peers_change: PeersCallback | None = None
+        # Called after the others have removed us from the room, for example
+        # because our network was down for too long.
+        self.on_removed: Callable[[], None] | None = None
+        self._router = PacketRouter(peer_manager)
+        self._presence = PresenceService(
+            self._router,
+            on_leave=self._handle_peer_leave,
+            on_timeout=self._handle_peer_timeout)
         # Background work. We keep references so that we can cancel it, and
         # because asyncio may drop a task that nobody refers to.
         self._join_task: asyncio.Task | None = None
         self._offer_tasks: dict[int, asyncio.Task] = {}  # by sender_id
         self._close_tasks: set[asyncio.Task] = set()
+        self._leftover_tasks: dict[int, asyncio.Task] = {}  # by sender_id
+        self._leave_task: asyncio.Task | None = None
 
     @property
     def members(self) -> list[Member]:
         """Everyone in the room, including us, sorted by sender_id."""
-        return sorted(self._members.values(), key=lambda m: m.sender_id)
+        present = [m for m in self._members.values()
+                   if m.sender_id not in self._departed]
+        return sorted(present, key=lambda m: m.sender_id)
 
     async def create_room(
         self,
@@ -97,12 +115,13 @@ class RoomController:
         name = self._validate(name, "Display name", MAX_NAME_LENGTH)
 
         self._busy = True
+        self._on_members_change = on_members_change
         self._on_peers_change = on_peers_change
         room = Room(self._signaling.generate_room_id(), title)
         creator = Member(sender_id=1, name=name)
         try:
             await self._signaling.create_room(room, creator)
-            await self._subscribe(room, creator, on_members_change)
+            await self._subscribe(room, creator)
         except SignalingError:
             self._busy = False
             await self._signaling.stop_listening()
@@ -113,6 +132,7 @@ class RoomController:
             raise
         self.room, self.local_member = room, creator
         self._members = {creator.sender_id: creator}
+        self._router.local_id = creator.sender_id
         return room
 
     async def join_room(
@@ -152,6 +172,7 @@ class RoomController:
         name = self._validate(name, "Display name", MAX_NAME_LENGTH)
 
         self._busy = True
+        self._on_members_change = on_members_change
         self._on_peers_change = on_peers_change
         self._join_task = asyncio.current_task()  # lets leave_room() stop us
         try:
@@ -160,12 +181,12 @@ class RoomController:
                 await self._signaling.join_room(room_id, name))
             self._members = {
                 m.sender_id: m for m in [*existing, self.local_member]}
+            self._router.local_id = self.local_member.sender_id
 
             # Listen BEFORE connecting. Another user may join while we are
             # still connecting; they already see us as an existing participant
             # and wait for our answer.
-            await self._subscribe(
-                self.room, self.local_member, on_members_change)
+            await self._subscribe(self.room, self.local_member)
 
             # Steps 8-10: one ICE connection per existing participant.
             states = await self._connect_to_peers(existing)
@@ -184,35 +205,70 @@ class RoomController:
             sender_id = state.member.sender_id
             # Skip a peer that left meanwhile, and keep a newer state if its
             # sender_id was already taken over by somebody else.
-            if sender_id in self._members:
+            if sender_id in self._members and sender_id not in self._departed:
                 self._peer_states.setdefault(sender_id, state)
         return self.room, list(self._peer_states.values())
 
-    async def leave_room(self) -> None:
-        """Leave the room, or stop a join that is still in progress."""
-        if self._join_task:
-            # join_room() cleans up after itself when it is cancelled.
-            self._join_task.cancel()
-            await asyncio.gather(self._join_task, return_exceptions=True)
-        await self._abandon_room()
+    async def leave_room(self) -> bool:
+        """Run use case UC3: Leave a Meeting (steps 4-10).
 
-    async def _subscribe(
-        self, room: Room, me: Member, on_members_change: MembersCallback
-    ) -> None:
+        It also stops a join that is still in progress, and does nothing if
+        the user is not in a room. It never raises SignalingError, because a
+        network problem must not keep the user in the meeting (BR2).
+
+        Returns:
+            True if our data was removed from Firebase. False if some of it
+            may still be there (E1); the remaining participants remove it.
+        """
+        # shield(): if our caller is cancelled, the clean-up still finishes.
+        return await asyncio.shield(self._start_leaving(update_server=True))
+
+    def _start_leaving(self, update_server: bool) -> asyncio.Task:
+        """Leave in a background task, or return the one already running.
+
+        The user may close the window while "Leave Meeting" is still working.
+        Sharing one task makes sure that the clean-up runs only once.
+
+        Args:
+            update_server: False if our data is already gone from Firebase.
+
+        Returns:
+            The task; its result is the return value of leave_room().
+        """
+        if not self._leave_task:
+            self._leave_task = asyncio.create_task(self._leave(update_server))
+        return self._leave_task
+
+    async def _leave(self, update_server: bool) -> bool:
+        """Do the work of leave_room(); see there.
+
+        Args:
+            update_server: False if our data is already gone from Firebase.
+
+        Returns:
+            True unless some of our data may still be on Firebase.
+        """
+        try:
+            if self._join_task:
+                # join_room() cleans up after itself when it is cancelled.
+                self._join_task.cancel()
+                await asyncio.gather(self._join_task, return_exceptions=True)
+            return await self._abandon_room(update_server)
+        finally:
+            self._leave_task = None
+
+    async def _subscribe(self, room: Room, me: Member) -> None:
         """Start watching the member list and the offers addressed to us.
 
         Args:
             room: The room to watch.
             me: Our own membership.
-            on_members_change: Called with the member list when it changes.
 
         Raises:
             SignalingError: Firebase cannot be reached.
         """
         await self._signaling.subscribe_members(
-            room.room_id,
-            lambda members: self._handle_members_change(
-                members, on_members_change))
+            room.room_id, self._handle_members_change)
         await self._signaling.subscribe_offers(
             room.room_id, me.sender_id, self._handle_incoming_offer)
 
@@ -232,10 +288,7 @@ class RoomController:
             SignalingError: Firebase cannot be reached (E4).
         """
         tasks = [
-            asyncio.create_task(self._peer_manager.connect_as_joiner(
-                self.room.room_id, self.local_member.sender_id, peer,
-                self._signaling))
-            for peer in peers
+            asyncio.create_task(self._connect_to_peer(peer)) for peer in peers
         ]
         try:
             return await asyncio.gather(*tasks)
@@ -247,65 +300,215 @@ class RoomController:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def _abandon_room(self) -> None:
+    async def _connect_to_peer(self, peer: Member) -> PeerState:
+        """Connect to one participant and start watching the connection.
+
+        Args:
+            peer: The participant.
+
+        Returns:
+            The resulting connection state.
+
+        Raises:
+            SignalingError: Firebase cannot be reached (E4).
+        """
+        state = await self._peer_manager.connect_as_joiner(
+            self.room.room_id, self.local_member.sender_id, peer,
+            self._signaling)
+        if state.status == PeerStatus.CONNECTED:
+            # Watch at once: the other attempts may take many more seconds.
+            self._presence.watch(peer.sender_id)
+        return state
+
+    async def _abandon_room(self, update_server: bool = True) -> bool:
         """Release everything that belongs to the current room, if any.
 
-        Used both for leaving and for a failed join. Afterwards the user is
-        outside any room and may create or join another one.
+        Used both for leaving (UC3 steps 4-10) and for a failed join.
+        Afterwards the user is outside any room and may create or join
+        another one.
+
+        Args:
+            update_server: False if our data is already gone from Firebase.
+
+        Returns:
+            True unless some of our data may still be on Firebase.
         """
-        # 1. Stop reacting to events from the room.
+        # Step 4: stop reacting to events from the room, including connections
+        # that are still being set up. Camera, microphone and screen sharing
+        # must also be stopped here once they exist.
         await self._signaling.stop_listening()
-        offer_tasks = list(self._offer_tasks.values())
-        for task in offer_tasks:
+        tasks = [*self._offer_tasks.values(), *self._leftover_tasks.values()]
+        for task in tasks:
             task.cancel()
         await asyncio.gather(
-            *offer_tasks, *self._close_tasks, return_exceptions=True)
+            *tasks, *self._close_tasks, return_exceptions=True)
 
-        # 2. Close the UDP sockets.
+        # Step 5: say goodbye while the connections are still open.
+        await self._presence.announce_leave()
+
+        # Step 7: close the UDP sockets.
         await self._peer_manager.close_all()
 
-        # 3. Remove our data from Firebase. The membership goes last: as soon
-        #    as it is gone, somebody else may receive our sender_id, and we
-        #    must not delete their signaling data. If Firebase is unreachable
-        #    there is nothing more we can do, so errors are ignored.
-        if self.room and self.local_member:
-            room_id, my_id = self.room.room_id, self.local_member.sender_id
-            peer_ids = [sid for sid in self._members if sid != my_id]
-            try:
-                await self._signaling.delete_member_signals(
-                    room_id, my_id, peer_ids)
-            except SignalingError:
-                pass
-            try:
-                await self._signaling.remove_member(room_id, my_id)
-            except SignalingError:
-                pass
+        # Steps 8-10: remove our data from Firebase.
+        server_updated = True
+        if update_server and self.room and self.local_member:
+            server_updated = await self._remove_own_data()
 
-        # 4. Forget the local state.
+        # Forget the local state.
         self.room = None
         self.local_member = None
         self._members.clear()
         self._peer_states.clear()
         self._offer_tasks.clear()
+        self._leftover_tasks.clear()
+        self._departed.clear()
         self._busy = False
+        return server_updated
 
-    def _handle_members_change(
-        self, members: list[Member], callback: MembersCallback
-    ) -> None:
+    async def _remove_own_data(self) -> bool:
+        """Remove us from Firebase, and the room too if it is now empty.
+
+        The membership goes after the signaling data: as soon as it is gone,
+        somebody else may receive our sender_id, and we must not delete their
+        signaling data (BR3).
+
+        Returns:
+            True if everything was removed. If Firebase is unreachable (E1)
+            the result is False instead of an exception, because the user can
+            always leave (BR2).
+        """
+        room_id, my_id = self.room.room_id, self.local_member.sender_id
+        peer_ids = [sid for sid in self._members if sid != my_id]
+        steps = (
+            lambda: self._signaling.delete_member_signals(
+                room_id, my_id, peer_ids),
+            lambda: self._signaling.remove_member(room_id, my_id),
+            lambda: self._signaling.delete_room_if_empty(room_id),
+        )
+        complete = True
+        try:
+            # One limit for all requests together, so that a user without
+            # Internet does not wait for several timeouts in a row.
+            async with asyncio.timeout(LEAVE_TIMEOUT):
+                for step in steps:
+                    try:
+                        await step()
+                    except SignalingError:
+                        complete = False  # still try the next step
+        except TimeoutError:
+            complete = False
+        return complete
+
+    def _handle_peer_leave(self, sender_id: int) -> None:
+        """React to a LEAVE packet (UC3 step 6, the other side).
+
+        The peer normally removes its own data from Firebase right after the
+        packet. We only do it if the data is still there much later (E1).
+
+        Args:
+            sender_id: The peer that is leaving.
+        """
+        self._mark_departed(sender_id, LEFTOVER_DELAY)
+
+    def _handle_peer_timeout(self, sender_id: int) -> None:
+        """React to a peer that sent nothing for PEER_TIMEOUT seconds (E3).
+
+        Args:
+            sender_id: The silent peer.
+        """
+        self._mark_departed(sender_id, 0)
+
+    def _mark_departed(self, sender_id: int, delay: float) -> None:
+        """Disconnect a peer that is gone but still a member on Firebase.
+
+        Args:
+            sender_id: The peer.
+            delay: Seconds to wait before removing its data for it.
+        """
+        gone = self._members.get(sender_id)
+        if not gone:
+            return  # Firebase told us first; everything is done already
+        self._departed.add(sender_id)
+        self._disconnect_peer(sender_id)
+        self._cancel_leftover_task(sender_id)
+        self._leftover_tasks[sender_id] = asyncio.create_task(
+            self._remove_leftovers(gone, delay))
+        self._notify_ui(peers_changed=True)
+
+    async def _remove_leftovers(self, gone: Member, delay: float) -> None:
+        """Remove the data of a departed peer from Firebase (BR5).
+
+        The task is cancelled as soon as the peer disappears from the member
+        list, so usually it has nothing to do.
+
+        Args:
+            gone: The departed peer.
+            delay: Seconds to wait first.
+        """
+        await asyncio.sleep(delay)
+        while True:
+            try:
+                still_member = await self._signaling.remove_leftover_member(
+                    self.room.room_id, self.local_member, gone)
+                break
+            except SignalingError:
+                # Perhaps it is our own network that is down. Try again later.
+                await asyncio.sleep(LEFTOVER_RETRY_INTERVAL)
+        if not still_member:
+            self._handle_own_removal()
+
+    def _handle_own_removal(self) -> None:
+        """Close the room on our side after the others removed us.
+
+        They have closed their connections to us, so staying on the meeting
+        screen would be misleading. The user can join again.
+        """
+        if self._leave_task:
+            return  # we are leaving anyway
+        task = self._start_leaving(update_server=False)
+        task.add_done_callback(
+            lambda _: self.on_removed() if self.on_removed else None)
+
+    def _cancel_leftover_task(self, sender_id: int) -> None:
+        """Stop a planned removal, if there is one.
+
+        Args:
+            sender_id: The departed peer.
+        """
+        task = self._leftover_tasks.pop(sender_id, None)
+        if task:
+            task.cancel()
+
+    def _notify_ui(self, peers_changed: bool) -> None:
+        """Send the current members, and maybe the peer states, to the UI.
+
+        Args:
+            peers_changed: True if the connection states changed too.
+        """
+        if self._on_members_change:
+            self._on_members_change(self.members)
+        if peers_changed and self._on_peers_change:
+            self._on_peers_change(list(self._peer_states.values()))
+
+    def _handle_members_change(self, members: list[Member]) -> None:
         """Update cached members, drop peers that left, and notify the UI.
+
+        This is UC3 step 9 on the side of the remaining participants.
 
         Args:
             members: The complete new member list.
-            callback: The UI function to call.
         """
         current = {m.sender_id: m for m in members}
+        if self.local_member and self.local_member not in members:
+            self._handle_own_removal()
+            return
         left_ids = self._members.keys() - current.keys()
         self._members = current
         for sender_id in left_ids:
+            self._departed.discard(sender_id)
+            self._cancel_leftover_task(sender_id)
             self._disconnect_peer(sender_id)
-        callback(members)
-        if left_ids and self._on_peers_change:
-            self._on_peers_change(list(self._peer_states.values()))
+        self._notify_ui(peers_changed=bool(left_ids))
 
     def _disconnect_peer(self, sender_id: int) -> None:
         """Forget a peer that left and close its connection in the background.
@@ -313,6 +516,7 @@ class RoomController:
         Args:
             sender_id: The peer that left.
         """
+        self._presence.unwatch(sender_id)
         self._peer_states.pop(sender_id, None)
         offer_task = self._offer_tasks.pop(sender_id, None)
         if offer_task:
@@ -335,6 +539,10 @@ class RoomController:
         """
         if not self.room or not self.local_member:
             return
+        # An offer always comes from a new owner of this sender_id. If the
+        # previous owner was marked as departed, that is over now.
+        self._departed.discard(from_id)
+        self._cancel_leftover_task(from_id)
         previous = self._offer_tasks.get(from_id)
         if previous:
             previous.cancel()  # a newer offer replaces the unfinished one
@@ -371,6 +579,8 @@ class RoomController:
             offer,
             self._signaling,
         )
+        if state.status == PeerStatus.CONNECTED:
+            self._presence.watch(from_id)
         # PeerManager only knows the sender_id; add the real display name.
         self._peer_states[from_id] = PeerState(
             member=self._members.get(from_id, state.member),

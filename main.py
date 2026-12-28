@@ -21,7 +21,7 @@ async def run() -> None:
     window.show()
     await window.closed.wait()
     try:
-        await controller.leave_room()  # also stops a join in progress
+        await controller.leave_room()  # UC3 A2; also stops a join
         await signaling.close()
     finally:
         # Last, so that attempts stopped by leave_room() are included.

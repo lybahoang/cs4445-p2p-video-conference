@@ -20,6 +20,8 @@ class MainWindow(QMainWindow):
         """Build the pages and show the home page."""
         super().__init__()
         self._controller = controller
+        self._controller.on_removed = self._on_removed
+        self._leave_dialog: QMessageBox | None = None
         self._members_cache: list[Member] = []
         self._peer_states: dict[int, PeerState] = {}
         self.closed = asyncio.Event()  # main.py waits for this
@@ -88,7 +90,7 @@ class MainWindow(QMainWindow):
         return page
 
     def _build_room(self) -> QWidget:
-        """Page 3: title, Room ID, camera/mic status, and participant list."""
+        """Page 3: title, Room ID, camera/mic status, participants, Leave button."""
         page = QWidget()
         layout = QVBoxLayout(page)
         self._room_title = QLabel()
@@ -97,12 +99,15 @@ class MainWindow(QMainWindow):
         self._room_id.setReadOnly(True)
         self._media_status = QLabel("Camera: Off | Microphone: Off")
         self._members = QListWidget()
+        self._leave_btn = QPushButton("Leave Meeting")
+        self._leave_btn.clicked.connect(self._on_leave_clicked)
         for widget in (
             self._room_title,
             QLabel("Room ID"),
             self._room_id,
             self._media_status,
             self._members,
+            self._leave_btn,
         ):
             layout.addWidget(widget)
         return page
@@ -176,6 +181,62 @@ class MainWindow(QMainWindow):
                 room.title, room.room_id, self._controller.members, states)
         finally:
             self._set_join_form_enabled(True)
+
+    def _on_leave_clicked(self) -> None:
+        """Ask for confirmation (UC3 steps 1-2).
+
+        open() returns at once, so the meeting continues behind the question.
+        """
+        box = QMessageBox(
+            QMessageBox.Icon.Question, "Leave Meeting",
+            "Do you want to leave this meeting?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            self)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        box.finished.connect(self._on_leave_answered)
+        self._leave_dialog = box
+        box.open()
+
+    @asyncSlot(int)
+    async def _on_leave_answered(self, answer: int) -> None:
+        """Leave after 'Yes' (UC3 steps 3-11); do nothing after 'No' (A1).
+
+        Args:
+            answer: The button that closed the question.
+        """
+        self._leave_dialog = None
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._leave_btn.setEnabled(False)
+        self._leave_btn.setText("Leaving...")
+        server_updated = await self._controller.leave_room()
+        self._go_home()
+        if not server_updated:
+            # E1: the user has left, but Firebase may still list them.
+            self._show_error(
+                "Connection error",
+                "You have left the meeting, but the signaling server could "
+                "not be reached. Your name may still appear in the room.")
+
+    def _on_removed(self) -> None:
+        """Go home after the other participants removed us from the room."""
+        if self._leave_dialog:
+            self._leave_dialog.reject()  # the question is no longer relevant
+        self._go_home()
+        self._show_error(
+            "Disconnected",
+            "You lost the connection to the meeting. You can join it again.")
+
+    def _go_home(self) -> None:
+        """Reset the room page and both forms, then show the home page."""
+        self._leave_btn.setEnabled(True)
+        self._leave_btn.setText("Leave Meeting")
+        self._members_cache = []
+        self._peer_states = {}
+        self._members.clear()
+        self._on_create_cancel()
+        self._on_join_cancel()
 
     def _enter_room(
         self,

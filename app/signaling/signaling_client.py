@@ -24,11 +24,12 @@ its answer to the inbox of member 3 (signals/m3/m1/answer).
 
 Firebase offers three HTTP features that we use here:
     * REST: every node is a URL ending in ".json" (GET, PUT, DELETE).
-    * ETag: a version tag of a node, used for transactions in join_room().
+    * ETag: a version tag of a node, used for transactions (see join_room()).
     * Server-Sent Events (SSE): a GET request that stays open, on which the
       server sends a line of text whenever the data changes.
 """
 import asyncio
+import json
 import uuid
 from typing import Callable
 
@@ -136,7 +137,11 @@ class SignalingClient:
         for _ in range(TRANSACTION_MAX_RETRIES):
             members_data, etag = await self._request_with_etag(
                 f"rooms/{room_id}/members")
-            members_map = dict(members_data or {})
+            if not members_data:
+                # The last member has just left, so the room is being deleted
+                # (UC3 BR4). Joining now would create a room without a title.
+                raise RoomNotFoundError("Room not found")
+            members_map = dict(members_data)
 
             # BR3: take the lowest sender_id that nobody uses. If 1-5 are all
             # taken, the room is full (BR1).
@@ -172,6 +177,71 @@ class SignalingClient:
             SignalingError: Firebase cannot be reached.
         """
         await self._request("DELETE", f"rooms/{room_id}/members/m{sender_id}")
+
+    async def delete_room_if_empty(self, room_id: str) -> None:
+        """Delete the room if nobody is in it (UC3 step 10, A3).
+
+        Checking first and deleting later would be dangerous: a user could
+        join between the two. As in join_room(), the ETag makes Firebase
+        refuse the deletion if anything in the room has changed since we
+        looked, and then we look again.
+
+        Args:
+            room_id: The room.
+
+        Raises:
+            SignalingError: Firebase cannot be reached, or the room kept
+                changing during every retry.
+        """
+        path = f"rooms/{room_id}"
+        for _ in range(TRANSACTION_MAX_RETRIES):
+            room, etag = await self._request_with_etag(path)
+            if not room or room.get("members"):
+                return  # already deleted, or still in use
+            # In Firebase, writing null to a node deletes it.
+            if await self._conditional_put(path, None, etag) == 200:
+                return
+        raise SignalingError("Could not delete the room.")
+
+    async def remove_leftover_member(
+        self, room_id: str, me: Member, gone: Member
+    ) -> bool:
+        """Remove the data of a member who left without doing it (UC3 BR5).
+
+        When two peers lose contact, each of them believes that the other one
+        is gone. The transaction lets only the first one win: the other finds
+        that it has been removed itself, and must not remove anybody.
+
+        Args:
+            room_id: The room.
+            me: Our own membership.
+            gone: The member to remove.
+
+        Returns:
+            True if `gone` is no longer a member. False if we are no longer a
+            member ourselves; then nothing was changed.
+
+        Raises:
+            SignalingError: Firebase cannot be reached, or the member list
+                kept changing during every retry.
+        """
+        path = f"rooms/{room_id}/members"
+        for _ in range(TRANSACTION_MAX_RETRIES):
+            data, etag = await self._request_with_etag(path)
+            members = self._parse_members(data or {})
+            if me not in members:
+                return False
+            if gone not in members:
+                return True  # somebody else was faster
+            others = [m.sender_id for m in members if m != gone]
+            # Signaling data first, membership last (BR3).
+            await self.delete_member_signals(room_id, gone.sender_id, others)
+            remaining = {
+                f"m{m.sender_id}": {"name": m.name}
+                for m in members if m != gone}
+            if await self._conditional_put(path, remaining, etag) == 200:
+                return True
+        raise SignalingError("Could not remove the member.")
 
     async def publish_offer(self, room_id: str, from_id: int, to_id: int,
                             desc: SignalDescription) -> None:
@@ -423,12 +493,14 @@ class SignalingClient:
         except (aiohttp.ClientError, asyncio.TimeoutError) as error:
             raise SignalingError("Firebase request failed.") from error
 
-    async def _conditional_put(self, path: str, body: dict, etag: str) -> int:
+    async def _conditional_put(
+        self, path: str, body: dict | None, etag: str
+    ) -> int:
         """Write a node only if nobody has changed it since we read it.
 
         Args:
             path: The node to write.
-            body: The new content.
+            body: The new content, or None to delete the node.
             etag: Version tag returned by _request_with_etag().
 
         Returns:
@@ -440,8 +512,10 @@ class SignalingClient:
         try:
             async with self._get_session().put(
                 self._url(path),
-                json=body,
-                headers={"If-Match": etag},
+                # Not json=body: aiohttp sends nothing at all for json=None,
+                # but Firebase needs the text "null".
+                data=json.dumps(body),
+                headers={"If-Match": etag, "Content-Type": "application/json"},
                 timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT),
             ) as reply:
                 if reply.status == 412:

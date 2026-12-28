@@ -1,4 +1,4 @@
-# P2P Video Conference (UC1: Create a Meeting, UC2: Join a Meeting)
+# P2P Video Conference (UC1: Create, UC2: Join, UC3: Leave a Meeting)
 
 ## Setup (Python 3.11+)
     python -m venv .venv
@@ -20,11 +20,14 @@ In the Firebase console, create a Realtime Database and set these rules
     app/room        RoomController: use case logic
     app/signaling   SignalingClient: Firebase only
     app/network     PeerManager: ICE connections (UDP) to other peers
+    app/protocol    packet format and PacketRouter
+    app/services    PresenceService: LEAVE, PING/PONG, 6-second timeout
     app/models.py   shared data objects
     tests/          unit tests
-Add later: app/protocol (packet, PacketRouter),
-app/services (chat, audio, camera, screen).
+Add later: app/services (chat, audio, camera, screen). Each service registers
+its packet types with PacketRouter.
 
 ## Not done yet
-A "Leave" button (closing the window leaves the room, but an empty room stays
-on Firebase) and reconnecting the listeners after a network failure.
+Reconnecting the Firebase listeners after a network failure. All participants
+must run a version with UC3: older versions do not answer PING and are removed
+from the room after 6 seconds.

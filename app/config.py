@@ -15,6 +15,18 @@ SIGNAL_POLL_INTERVAL = 0.3   # seconds between answer polling checks
 STUN_SERVER = ("stun.l.google.com", 19302)
 METRICS_CSV_PATH = "connection_metrics.csv"
 
+# UC3: leaving a meeting
+PING_INTERVAL = 2             # seconds between two PING packets
+PEER_TIMEOUT = 6              # seconds of silence before a peer counts as gone
+LEAVE_REPEATS = 3             # copies of the LEAVE packet, since UDP loses some
+LEAVE_REPEAT_INTERVAL = 0.05  # seconds between those copies
+LEAVE_TIMEOUT = 10            # seconds allowed for removing our Firebase data
+# After a LEAVE, wait until the user has had time to remove their own data.
+# Must be longer than LEAVE_TIMEOUT.
+LEFTOVER_DELAY = 12
+LEFTOVER_RETRY_INTERVAL = 5   # seconds between attempts to remove it for them
+
+
 def load_database_url() -> str:
     """Read the Firebase database URL from the environment or the .env file.
 

@@ -22,6 +22,7 @@ import asyncio
 import csv
 import time
 from datetime import datetime, timezone
+from typing import Callable
 
 import aioice
 
@@ -45,7 +46,11 @@ class PeerManager:
         """
         self._stun_server = stun_server
         self._connections: dict[int, aioice.Connection] = {}  # by sender_id
+        self._receivers: dict[int, asyncio.Task] = {}  # by sender_id
         self._metrics: list[ConnectionMetric] = []
+        # Called with (sender_id, data) for every datagram that arrives.
+        # PeerManager does not know what the bytes mean (see PacketRouter).
+        self.on_data: Callable[[int, bytes], None] | None = None
 
     async def connect_as_joiner(
         self,
@@ -171,17 +176,56 @@ class PeerManager:
         Args:
             remote_id: sender_id of the peer.
         """
+        receiver = self._receivers.pop(remote_id, None)
+        if receiver:
+            receiver.cancel()
         conn = self._connections.pop(remote_id, None)
         if conn:
             await conn.close()
 
     async def close_all(self) -> None:
         """Close every open connection, and with it every UDP socket."""
+        for receiver in self._receivers.values():
+            receiver.cancel()
+        self._receivers.clear()
         connections = list(self._connections.values())
         self._connections.clear()
         # return_exceptions=True: one failing close must not stop the others.
         await asyncio.gather(
             *(conn.close() for conn in connections), return_exceptions=True)
+
+    async def send(self, remote_id: int, data: bytes) -> None:
+        """Send one UDP datagram to a peer, if it is connected.
+
+        UDP gives no guarantee anyway, so a failed send is treated like a
+        lost packet and not reported.
+
+        Args:
+            remote_id: sender_id of the peer.
+            data: The bytes to send.
+        """
+        conn = self._connections.get(remote_id)
+        if not conn:
+            return
+        try:
+            await conn.send(data)
+        except OSError:  # includes ConnectionError
+            pass
+
+    async def _receive(self, remote_id: int, conn: aioice.Connection) -> None:
+        """Pass on every datagram from one peer (runs in a background task).
+
+        Args:
+            remote_id: sender_id of the peer.
+            conn: The connection to read from.
+        """
+        while True:
+            try:
+                data = await conn.recv()
+            except ConnectionError:
+                return  # the connection was closed or lost
+            if self.on_data:
+                self.on_data(remote_id, data)
 
     def export_metrics(self, filepath: str = METRICS_CSV_PATH) -> None:
         """Write one CSV row per connection attempt, if there were any.
@@ -273,7 +317,12 @@ class PeerManager:
             conn: The new connection.
         """
         old = self._connections.get(remote_id)
+        old_receiver = self._receivers.get(remote_id)
         self._connections[remote_id] = conn
+        self._receivers[remote_id] = asyncio.create_task(
+            self._receive(remote_id, conn))
+        if old_receiver:
+            old_receiver.cancel()
         if old:
             await old.close()
 
