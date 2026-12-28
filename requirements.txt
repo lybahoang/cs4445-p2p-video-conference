@@ -3,3 +3,4 @@ qasync>=0.27        # runs asyncio inside the Qt event loop
 aiohttp>=3.9        # async HTTP client for the Firebase REST API
 python-dotenv>=1.0  # loads settings from the .env file
 pytest>=8.0         # unit tests
+aioice>=0.9         # async ICE, STUN candidate gathering, and UDP hole punching

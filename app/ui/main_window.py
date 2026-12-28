@@ -3,41 +3,54 @@ import asyncio
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (QFormLayout, QLabel, QLineEdit, QListWidget,
-                             QMainWindow, QPushButton, QStackedWidget,
-                             QVBoxLayout, QWidget)
+                             QMainWindow, QMessageBox, QPushButton,
+                             QStackedWidget, QVBoxLayout, QWidget)
 from qasync import asyncSlot
 
-from app.models import Member
-from app.room.room_controller import RoomController
-from app.signaling.signaling_client import SignalingError
+from app.models import Member, PeerState, PeerStatus
+from app.room.room_controller import AllConnectionsFailedError, RoomController
+from app.signaling.signaling_client import (RoomFullError, RoomNotFoundError,
+                                            SignalingError)
 
 
 class MainWindow(QMainWindow):
-    """Three pages: home, creation form and meeting room."""
+    """Four pages: home, create form, join form, and meeting room."""
 
     def __init__(self, controller: RoomController) -> None:
         """Build the pages and show the home page."""
         super().__init__()
         self._controller = controller
+        self._members_cache: list[Member] = []
+        self._peer_states: dict[int, PeerState] = {}
         self.closed = asyncio.Event()  # main.py waits for this
         self.setWindowTitle("P2P Video Conference")
-        self.resize(480, 320)
+        self.resize(520, 380)
         self._pages = QStackedWidget()
         self.setCentralWidget(self._pages)
-        for page in (self._build_home(), self._build_form(),
-                     self._build_room()):
+        for page in (
+            self._build_home(),
+            self._build_create_form(),
+            self._build_join_form(),
+            self._build_room(),
+        ):
             self._pages.addWidget(page)
 
     def _build_home(self) -> QWidget:
-        """Page 0: the "Create room" button."""
+        """Page 0: 'Create room' and 'Join Meeting' buttons."""
         page = QWidget()
-        button = QPushButton("Create room")
-        button.clicked.connect(lambda: self._pages.setCurrentIndex(1))
-        QVBoxLayout(page).addWidget(button, alignment=Qt.AlignmentFlag.AlignCenter)
+        layout = QVBoxLayout(page)
+        create_btn = QPushButton("Create room")
+        create_btn.clicked.connect(lambda: self._pages.setCurrentIndex(1))
+        join_btn = QPushButton("Join Meeting")
+        join_btn.clicked.connect(lambda: self._pages.setCurrentIndex(2))
+        layout.addStretch()
+        layout.addWidget(create_btn, alignment=Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(join_btn, alignment=Qt.AlignmentFlag.AlignCenter)
+        layout.addStretch()
         return page
 
-    def _build_form(self) -> QWidget:
-        """Page 1: inputs, error message, create and cancel buttons."""
+    def _build_create_form(self) -> QWidget:
+        """Page 1: UC1 room creation form."""
         page = QWidget()
         layout = QFormLayout(page)
         self._title = QLineEdit()
@@ -48,64 +61,194 @@ class MainWindow(QMainWindow):
         self._create = QPushButton("Create")
         self._create.clicked.connect(self._on_create)
         self._cancel = QPushButton("Cancel")
-        self._cancel.clicked.connect(self._on_cancel)  # alternative flow A2
+        self._cancel.clicked.connect(self._on_create_cancel)
         layout.addRow("Room title", self._title)
         layout.addRow("Your name", self._name)
         for widget in (self._error, self._create, self._cancel):
             layout.addRow(widget)
         return page
 
+    def _build_join_form(self) -> QWidget:
+        """Page 2: UC2 join room form (Room ID, display name, Join, Cancel)."""
+        page = QWidget()
+        layout = QFormLayout(page)
+        self._join_room_id = QLineEdit()
+        self._join_name = QLineEdit()
+        self._join_error = QLabel()
+        self._join_error.setWordWrap(True)
+        self._join_error.setStyleSheet("color: #c0392b;")
+        self._join_btn = QPushButton("Join")
+        self._join_btn.clicked.connect(self._on_join)
+        self._join_cancel = QPushButton("Cancel")
+        self._join_cancel.clicked.connect(self._on_join_cancel)  # A1
+        layout.addRow("Room ID", self._join_room_id)
+        layout.addRow("Your name", self._join_name)
+        for widget in (self._join_error, self._join_btn, self._join_cancel):
+            layout.addRow(widget)
+        return page
+
     def _build_room(self) -> QWidget:
-        """Page 2: title, room ID (selectable, to share) and member list."""
+        """Page 3: title, Room ID, camera/mic status, and participant list."""
         page = QWidget()
         layout = QVBoxLayout(page)
         self._room_title = QLabel()
         self._room_title.setTextFormat(Qt.TextFormat.PlainText)
         self._room_id = QLineEdit()
         self._room_id.setReadOnly(True)
+        self._media_status = QLabel("Camera: Off | Microphone: Off")
         self._members = QListWidget()
-        for widget in (self._room_title, QLabel("Room ID"), self._room_id,
-                       self._members):
+        for widget in (
+            self._room_title,
+            QLabel("Room ID"),
+            self._room_id,
+            self._media_status,
+            self._members,
+        ):
             layout.addWidget(widget)
         return page
 
     @asyncSlot()
     async def _on_create(self) -> None:
-        """Handle "Create". asyncSlot keeps the window responsive meanwhile."""
+        """Handle UC1 'Create' button."""
         self._error.clear()
-        self._set_form_enabled(False)  # prevents double clicks
+        self._set_create_form_enabled(False)
         try:
             room = await self._controller.create_room(
-                self._title.text(), self._name.text(), self._show_members)
+                self._title.text(),
+                self._name.text(),
+                self._show_members,
+                self._show_peer_states,
+            )
         except ValueError as error:
             self._error.setText(str(error))
         except SignalingError:
-            self._error.setText("Could not create the room. Check your "
-                                "connection and try again.")
+            self._error.setText(
+                "Could not create the room. Check your connection and try again.")
         else:
-            self._room_title.setText(room.title)
-            self._room_id.setText(room.room_id)
-            self._show_members([self._controller.local_member])
-            self._pages.setCurrentIndex(2)
+            self._enter_room(room.title, room.room_id,
+                             [self._controller.local_member], [])
         finally:
-            self._set_form_enabled(True)
+            self._set_create_form_enabled(True)
 
-    def _on_cancel(self) -> None:
-        """Clear the form and go home; nothing is sent to Firebase."""
+    @asyncSlot()
+    async def _on_join(self) -> None:
+        """Handle UC2 'Join' button."""
+        self._join_error.clear()
+        self._set_join_form_enabled(False)
+        try:
+            room, states = await self._controller.join_room(
+                self._join_room_id.text(),
+                self._join_name.text(),
+                self._show_members,
+                self._show_peer_states,
+            )
+        except ValueError as error:
+            # E1: invalid input; stay on step 2.
+            self._join_error.setText(str(error))
+        except RoomNotFoundError:
+            # E2: room not found; stay on step 2.
+            self._join_error.setText("Room not found")
+        except RoomFullError:
+            # E3: room full; stay on step 2.
+            self._join_error.setText("Room is full")
+        except AllConnectionsFailedError as error:
+            # E5: all peer connections failed; end use case and go home.
+            QMessageBox.warning(self, "Connection failed", str(error))
+            self._on_join_cancel()
+        except SignalingError:
+            # E4: signaling server unreachable; end use case and go home.
+            QMessageBox.critical(
+                self,
+                "Connection error",
+                "Could not reach the signaling server. Please try again later.",
+            )
+            self._on_join_cancel()
+        else:
+            members = [s.member for s in states]
+            if self._controller.local_member:
+                members.append(self._controller.local_member)
+            members.sort(key=lambda m: m.sender_id)
+            self._enter_room(room.title, room.room_id, members, states)
+        finally:
+            self._set_join_form_enabled(True)
+
+    def _enter_room(
+        self,
+        title: str,
+        room_id: str,
+        members: list[Member],
+        states: list[PeerState],
+    ) -> None:
+        """Populate and display the meeting room page."""
+        self._room_title.setText(title)
+        self._room_id.setText(room_id)
+        self._media_status.setText("Camera: Off | Microphone: Off")
+        self._members_cache = list(members)
+        self._peer_states = {s.member.sender_id: s for s in states}
+        self._render_members()
+        self._pages.setCurrentIndex(3)
+
+    def _on_create_cancel(self) -> None:
+        """Clear the create form and return home."""
         self._title.clear()
         self._name.clear()
         self._error.clear()
         self._pages.setCurrentIndex(0)
 
-    def _set_form_enabled(self, enabled: bool) -> None:
-        """Enable or disable the form controls."""
+    def _on_join_cancel(self) -> None:
+        """Clear the join form and return home (A1)."""
+        self._join_room_id.clear()
+        self._join_name.clear()
+        self._join_error.clear()
+        self._pages.setCurrentIndex(0)
+
+    def _set_create_form_enabled(self, enabled: bool) -> None:
+        """Enable or disable the create form controls."""
         for widget in (self._title, self._name, self._create, self._cancel):
             widget.setEnabled(enabled)
 
+    def _set_join_form_enabled(self, enabled: bool) -> None:
+        """Enable or disable the join form controls."""
+        for widget in (
+            self._join_room_id, self._join_name,
+            self._join_btn, self._join_cancel,
+        ):
+            widget.setEnabled(enabled)
+
     def _show_members(self, members: list[Member]) -> None:
-        """Redraw the member list."""
+        """Update cached members and redraw the participant list."""
+        self._members_cache = list(members)
+        self._render_members()
+
+    def _show_peer_states(self, states: list[PeerState]) -> None:
+        """Update peer connection statuses and redraw the participant list."""
+        for state in states:
+            self._peer_states[state.member.sender_id] = state
+        self._render_members()
+
+    def _render_members(self) -> None:
+        """Display each member along with their ICE connection status."""
         self._members.clear()
-        self._members.addItems(f"{m.sender_id}. {m.name}" for m in members)
+        local_id = (
+            self._controller.local_member.sender_id
+            if self._controller.local_member
+            else None
+        )
+        for m in self._members_cache:
+            if m.sender_id == local_id:
+                label = f"{m.sender_id}. {m.name} (You)"
+            else:
+                state = self._peer_states.get(m.sender_id)
+                if state is None:
+                    label = f"{m.sender_id}. {m.name} — connecting"
+                elif state.status == PeerStatus.CONNECTED:
+                    cand = f" ({state.candidate_type})" if state.candidate_type else ""
+                    label = f"{m.sender_id}. {m.name} — connected{cand}"
+                elif state.status == PeerStatus.FAILED:
+                    label = f"{m.sender_id}. {m.name} — failed ({state.reason})"
+                else:
+                    label = f"{m.sender_id}. {m.name} — {state.status.value}"
+            self._members.addItem(label)
 
     def closeEvent(self, event) -> None:
         """Tell main.py that the user closed the window."""

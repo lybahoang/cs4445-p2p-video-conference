@@ -1,0 +1,2 @@
+timestamp,room_id,local_sender_id,remote_sender_id,connection_time_ms,result,failure_reason,candidate_type
+2026-12-28T06:54:31.072151+00:00,6105e2b2e2924141b66754312acf50fb,1,2,274.34,success,,srflx
