@@ -221,9 +221,8 @@ class MainWindow(QMainWindow):
         self._render_members()
 
     def _show_peer_states(self, states: list[PeerState]) -> None:
-        """Update peer connection statuses and redraw the participant list."""
-        for state in states:
-            self._peer_states[state.member.sender_id] = state
+        """Replace all peer connection statuses and redraw the list."""
+        self._peer_states = {s.member.sender_id: s for s in states}
         self._render_members()
 
     def _render_members(self) -> None:

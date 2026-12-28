@@ -217,8 +217,12 @@ class SignalingClient:
     async def _listen_offers(self, stream: aiohttp.ClientResponse,
                              room_id: str, my_id: int,
                              on_offer: OfferCallback) -> None:
-        """Track seen peers and emit each new incoming offer once."""
-        seen_peers: set[int] = set()
+        """Emit each new incoming offer once.
+
+        Offers are told apart by their ICE ufrag, not only by sender_id,
+        because a sender_id is reused after its owner leaves the room.
+        """
+        seen_offers: dict[int, str] = {}  # sender_id -> ufrag of last offer
         try:
             async for line in stream.content:
                 if line.strip() in (b"event: put", b"event: patch"):
@@ -229,8 +233,8 @@ class SignalingClient:
                             continue
                         from_id = int(key[1:])
                         offer = payload.get("offer")
-                        if offer and from_id not in seen_peers:
-                            seen_peers.add(from_id)
+                        if offer and seen_offers.get(from_id) != offer["ufrag"]:
+                            seen_offers[from_id] = offer["ufrag"]
                             on_offer(from_id, self._deserialize_signal(offer))
         except (aiohttp.ClientError, SignalingError) as error:
             print(f"Offer listener stopped: {error!r}")
