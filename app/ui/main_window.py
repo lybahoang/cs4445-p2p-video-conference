@@ -132,7 +132,13 @@ class MainWindow(QMainWindow):
 
     @asyncSlot()
     async def _on_join(self) -> None:
-        """Handle UC2 'Join' button."""
+        """Run UC2 when the user presses 'Join' (steps 3-11).
+
+        @asyncSlot lets Qt call this coroutine from a button click. While it
+        waits for the network, the window keeps responding.
+
+        Each exception below matches one exception flow of the specification.
+        """
         self._join_error.clear()
         self._set_join_form_enabled(False)
         try:
@@ -153,22 +159,21 @@ class MainWindow(QMainWindow):
             self._join_error.setText("Room is full")
         except AllConnectionsFailedError as error:
             # E5: all peer connections failed; end use case and go home.
-            QMessageBox.warning(self, "Connection failed", str(error))
+            self._show_error("Connection failed", str(error))
             self._on_join_cancel()
         except SignalingError:
             # E4: signaling server unreachable; end use case and go home.
-            QMessageBox.critical(
-                self,
+            self._show_error(
                 "Connection error",
                 "Could not reach the signaling server. Please try again later.",
             )
             self._on_join_cancel()
+        except asyncio.CancelledError:
+            pass  # the window was closed while joining; nothing to show
         else:
-            members = [s.member for s in states]
-            if self._controller.local_member:
-                members.append(self._controller.local_member)
-            members.sort(key=lambda m: m.sender_id)
-            self._enter_room(room.title, room.room_id, members, states)
+            # Step 11: show the room, its members and each connection.
+            self._enter_room(
+                room.title, room.room_id, self._controller.members, states)
         finally:
             self._set_join_form_enabled(True)
 
@@ -179,7 +184,14 @@ class MainWindow(QMainWindow):
         members: list[Member],
         states: list[PeerState],
     ) -> None:
-        """Populate and display the meeting room page."""
+        """Fill in and show the meeting room page.
+
+        Args:
+            title: Room title.
+            room_id: Room ID, shown so that the user can share it.
+            members: Everyone in the room, including the user.
+            states: Connection state of each remote peer.
+        """
         self._room_title.setText(title)
         self._room_id.setText(room_id)
         self._media_status.setText("Camera: Off | Microphone: Off")
@@ -196,7 +208,7 @@ class MainWindow(QMainWindow):
         self._pages.setCurrentIndex(0)
 
     def _on_join_cancel(self) -> None:
-        """Clear the join form and return home (A1)."""
+        """Clear the join form and return to the home page (A1)."""
         self._join_room_id.clear()
         self._join_name.clear()
         self._join_error.clear()
@@ -208,12 +220,35 @@ class MainWindow(QMainWindow):
             widget.setEnabled(enabled)
 
     def _set_join_form_enabled(self, enabled: bool) -> None:
-        """Enable or disable the join form controls."""
+        """Enable the join form, or disable it while joining.
+
+        Args:
+            enabled: False prevents a second click during the attempt.
+        """
+        self._join_btn.setText("Join" if enabled else "Joining...")
         for widget in (
             self._join_room_id, self._join_name,
             self._join_btn, self._join_cancel,
         ):
             widget.setEnabled(enabled)
+
+    def _show_error(self, title: str, text: str) -> None:
+        """Show an error dialog without blocking the event loop.
+
+        open() returns immediately. exec() or QMessageBox.warning() would
+        start a second Qt event loop inside our coroutine, which can break
+        other asyncio tasks.
+
+        Args:
+            title: Title of the dialog.
+            text: Message for the user.
+        """
+        box = QMessageBox(
+            QMessageBox.Icon.Warning, title, text,
+            QMessageBox.StandardButton.Ok, self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        box.open()
 
     def _show_members(self, members: list[Member]) -> None:
         """Update cached members and redraw the participant list."""

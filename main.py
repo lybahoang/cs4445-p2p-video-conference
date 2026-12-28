@@ -20,9 +20,12 @@ async def run() -> None:
     window = MainWindow(controller)
     window.show()
     await window.closed.wait()
-    peer_manager.export_metrics()
-    await controller.leave_room()
-    await signaling.close()
+    try:
+        await controller.leave_room()  # also stops a join in progress
+        await signaling.close()
+    finally:
+        # Last, so that attempts stopped by leave_room() are included.
+        peer_manager.export_metrics()
 
 
 if __name__ == "__main__":

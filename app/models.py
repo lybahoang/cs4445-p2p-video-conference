@@ -26,7 +26,17 @@ class Room:
 
 @dataclass(frozen=True)
 class SignalDescription:
-    """ICE credentials and SDP candidates exchanged through Firebase."""
+    """What one peer must tell the other before they can connect directly.
+
+    It is called an "offer" when the joiner sends it and an "answer" when the
+    existing participant replies. The content has the same form in both cases.
+
+    Attributes:
+        ufrag: Short random user name of this ICE connection.
+        password: Used to verify that a check really comes from this peer.
+        candidates: Addresses where the peer may be reachable, one text line
+            each: "<foundation> 1 udp <priority> <ip> <port> typ <type>".
+    """
     ufrag: str
     password: str
     candidates: list[str] = field(default_factory=list)
@@ -34,7 +44,15 @@ class SignalDescription:
 
 @dataclass(frozen=True)
 class PeerState:
-    """UI-facing state for one remote peer connection."""
+    """Connection to one remote peer, as shown in the participant list.
+
+    Attributes:
+        member: The remote peer.
+        status: Connecting, connected or failed.
+        reason: Why the connection failed; empty otherwise.
+        candidate_type: How the peer was reached (host, srflx or prflx);
+            empty unless connected.
+    """
     member: Member
     status: PeerStatus
     reason: str = ""

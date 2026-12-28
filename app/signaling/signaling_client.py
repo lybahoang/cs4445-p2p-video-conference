@@ -17,6 +17,16 @@ Database layout:
         }
     }
 Member keys start with "m" because Firebase turns numeric keys into arrays.
+
+How to read "signals": signals/m<X> is the inbox of member X. Joiner 3 writes
+its offer to the inbox of member 1 (signals/m1/m3/offer), and member 1 writes
+its answer to the inbox of member 3 (signals/m3/m1/answer).
+
+Firebase offers three HTTP features that we use here:
+    * REST: every node is a URL ending in ".json" (GET, PUT, DELETE).
+    * ETag: a version tag of a node, used for transactions in join_room().
+    * Server-Sent Events (SSE): a GET request that stays open, on which the
+      server sends a line of text whenever the data changes.
 """
 import asyncio
 import uuid
@@ -48,7 +58,11 @@ class SignalingClient:
     """The only class in the project that knows about Firebase."""
 
     def __init__(self, database_url: str) -> None:
-        """Store the database URL. The HTTP session is created on first use."""
+        """Store the database URL. The HTTP session is created on first use.
+
+        Args:
+            database_url: Firebase URL without a trailing slash.
+        """
         self._base_url = database_url
         self._session: aiohttp.ClientSession | None = None
         self._listener: asyncio.Task | None = None        # member watcher
@@ -59,7 +73,15 @@ class SignalingClient:
         return uuid.uuid4().hex
 
     async def create_room(self, room: Room, creator: Member) -> None:
-        """Write the room and its first member in one request."""
+        """Write the room and its first member in one request.
+
+        Args:
+            room: The new room.
+            creator: Its first member.
+
+        Raises:
+            SignalingError: Firebase cannot be reached.
+        """
         await self._request("PUT", f"rooms/{room.room_id}", {
             "title": room.title,
             "created_at": {".sv": "timestamp"},
@@ -67,21 +89,45 @@ class SignalingClient:
         })
 
     async def delete_room(self, room_id: str) -> None:
-        """Remove a room. Used to clean up after a failed creation."""
+        """Remove a room. Used to clean up after a failed creation.
+
+        Args:
+            room_id: The room to remove.
+
+        Raises:
+            SignalingError: Firebase cannot be reached.
+        """
         await self._request("DELETE", f"rooms/{room_id}")
 
     async def join_room(
         self, room_id: str, name: str
     ) -> tuple[Room, Member, list[Member]]:
-        """Atomically verify the room, check capacity, and register a member.
+        """Check the room and register the user in it (UC2 steps 5-7).
 
-        Uses Firebase REST ETags (If-Match) to perform a single-transaction
-        check-and-register against concurrent joiners (UC2 steps 5-7).
+        Problem: two users may join at the same moment. Both could read
+        "4 members", both could take sender_id 5, and one would overwrite the
+        other. The check and the write must therefore act as one transaction.
+
+        Solution (optimistic locking):
+            1. Read the member list together with its ETag (version tag).
+            2. Choose a free sender_id.
+            3. Write the new list with the header "If-Match: <ETag>". Firebase
+               accepts it only if the list has not changed since step 1;
+               otherwise it replies 412 and we start again from step 1.
+
+        Args:
+            room_id: The room to join.
+            name: Display name of the user.
+
+        Returns:
+            The room, our own membership, and the members who were there
+            before us.
 
         Raises:
-            RoomNotFoundError: if the room does not exist (E2).
-            RoomFullError: if the room already has MAX_MEMBERS (E3).
-            SignalingError: if Firebase cannot be reached or retries exhaust.
+            RoomNotFoundError: The room does not exist (E2).
+            RoomFullError: The room already has MAX_MEMBERS (E3).
+            SignalingError: Firebase cannot be reached, or other users kept
+                changing the list during every retry (E4).
         """
         title = await self._request("GET", f"rooms/{room_id}/title")
         if title is None:
@@ -92,9 +138,8 @@ class SignalingClient:
                 f"rooms/{room_id}/members")
             members_map = dict(members_data or {})
 
-            if len(members_map) >= MAX_MEMBERS:
-                raise RoomFullError("Room is full")
-
+            # BR3: take the lowest sender_id that nobody uses. If 1-5 are all
+            # taken, the room is full (BR1).
             used_ids = {int(key[1:]) for key in members_map}
             free_id = next(
                 (i for i in range(1, MAX_MEMBERS + 1) if i not in used_ids),
@@ -117,12 +162,30 @@ class SignalingClient:
         raise SignalingError("Could not register in room due to concurrent updates.")
 
     async def remove_member(self, room_id: str, sender_id: int) -> None:
-        """Remove one member entry from the room (cleanup for E4/E5)."""
+        """Remove one member from the room.
+
+        Args:
+            room_id: The room.
+            sender_id: The member to remove.
+
+        Raises:
+            SignalingError: Firebase cannot be reached.
+        """
         await self._request("DELETE", f"rooms/{room_id}/members/m{sender_id}")
 
     async def publish_offer(self, room_id: str, from_id: int, to_id: int,
                             desc: SignalDescription) -> None:
-        """Publish an ICE offer from `from_id` addressed to `to_id`."""
+        """Put our offer into the inbox of another member (UC2 step 8).
+
+        Args:
+            room_id: The room.
+            from_id: Our own sender_id.
+            to_id: The member who should answer.
+            desc: Our ICE credentials and candidates.
+
+        Raises:
+            SignalingError: Firebase cannot be reached.
+        """
         await self._request(
             "PUT",
             f"rooms/{room_id}/signals/m{to_id}/m{from_id}/offer",
@@ -131,30 +194,78 @@ class SignalingClient:
 
     async def publish_answer(self, room_id: str, from_id: int, to_id: int,
                              desc: SignalDescription) -> None:
-        """Publish an ICE answer from `from_id` back to `to_id`."""
+        """Put our answer into the inbox of the joiner (UC2 step 9).
+
+        Args:
+            room_id: The room.
+            from_id: Our own sender_id.
+            to_id: The joiner who sent the offer.
+            desc: Our ICE credentials and candidates.
+
+        Raises:
+            SignalingError: Firebase cannot be reached.
+        """
         await self._request(
             "PUT",
             f"rooms/{room_id}/signals/m{to_id}/m{from_id}/answer",
             self._serialize_signal(desc),
         )
 
-    async def wait_for_answer(self, room_id: str, from_id: int, to_id: int,
-                              timeout: float) -> SignalDescription:
-        """Poll until `to_id` publishes an answer for `from_id`, or timeout."""
-        path = f"rooms/{room_id}/signals/m{from_id}/m{to_id}/answer"
-        deadline = asyncio.get_running_loop().time() + timeout
+    async def wait_for_answer(self, room_id: str, my_id: int,
+                              peer_id: int) -> SignalDescription:
+        """Ask Firebase repeatedly until a peer has answered our offer.
+
+        This method has no time limit of its own; the caller sets one with
+        asyncio.timeout().
+
+        Args:
+            room_id: The room.
+            my_id: Our own sender_id.
+            peer_id: The member who should answer.
+
+        Returns:
+            The peer's ICE credentials and candidates.
+
+        Raises:
+            SignalingError: Firebase cannot be reached.
+        """
+        path = f"rooms/{room_id}/signals/m{my_id}/m{peer_id}/answer"
         while True:
             data = await self._request("GET", path)
             if data:
                 return self._deserialize_signal(data)
-            if asyncio.get_running_loop().time() >= deadline:
-                raise asyncio.TimeoutError("Timed out waiting for ICE answer.")
             await asyncio.sleep(SIGNAL_POLL_INTERVAL)
+
+    async def delete_answer(
+        self, room_id: str, my_id: int, peer_id: int
+    ) -> None:
+        """Remove an old answer from our inbox before sending a new offer.
+
+        Args:
+            room_id: The room.
+            my_id: Our own sender_id.
+            peer_id: The member whose answer is removed.
+
+        Raises:
+            SignalingError: Firebase cannot be reached.
+        """
+        await self._request(
+            "DELETE", f"rooms/{room_id}/signals/m{my_id}/m{peer_id}/answer")
 
     async def delete_member_signals(
         self, room_id: str, sender_id: int, peer_ids: list[int] | None = None
     ) -> None:
-        """Remove signaling data sent to or created by `sender_id`."""
+        """Remove all signaling data of one member.
+
+        Args:
+            room_id: The room.
+            sender_id: The member whose inbox is emptied.
+            peer_ids: Members whose inbox may contain data written by
+                `sender_id`; that data is removed too.
+
+        Raises:
+            SignalingError: Firebase cannot be reached.
+        """
         await self._request("DELETE", f"rooms/{room_id}/signals/m{sender_id}")
         for peer_id in peer_ids or []:
             await self._request(
@@ -163,32 +274,63 @@ class SignalingClient:
 
     async def subscribe_members(self, room_id: str,
                                 on_change: MembersCallback) -> None:
-        """Watch the member list via Server-Sent Events."""
+        """Watch the member list in a background task.
+
+        Args:
+            room_id: The room.
+            on_change: Called with the complete list after every change.
+
+        Raises:
+            SignalingError: Firebase cannot be reached.
+        """
         stream = await self._open_stream(f"rooms/{room_id}/members")
         self._listener = asyncio.create_task(
             self._listen_members(stream, room_id, on_change))
 
     async def subscribe_offers(self, room_id: str, my_id: int,
                                on_offer: OfferCallback) -> None:
-        """Watch incoming offers addressed to `my_id` via SSE."""
+        """Watch our inbox for offers in a background task.
+
+        Args:
+            room_id: The room.
+            my_id: Our own sender_id.
+            on_offer: Called with (sender_id, offer) for every new offer.
+
+        Raises:
+            SignalingError: Firebase cannot be reached.
+        """
         stream = await self._open_stream(f"rooms/{room_id}/signals/m{my_id}")
         self._offer_listener = asyncio.create_task(
             self._listen_offers(stream, room_id, my_id, on_offer))
 
-    async def close(self) -> None:
-        """Stop all listeners and close the network session."""
+    async def stop_listening(self) -> None:
+        """Stop watching the room. Does nothing if we are not watching."""
         for task in (self._listener, self._offer_listener):
             if task:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
         self._listener = None
         self._offer_listener = None
+
+    async def close(self) -> None:
+        """Stop all listeners and close the network session."""
+        await self.stop_listening()
         if self._session:
             await self._session.close()
             self._session = None
 
     async def _open_stream(self, path: str) -> aiohttp.ClientResponse:
-        """Open a long-lived Firebase Server-Sent Events stream."""
+        """Open a Server-Sent Events stream on one node.
+
+        Args:
+            path: The node to watch.
+
+        Returns:
+            A response that stays open; the caller must close it.
+
+        Raises:
+            SignalingError: Firebase cannot be reached.
+        """
         try:
             stream = await asyncio.wait_for(
                 self._get_session().get(
@@ -203,7 +345,16 @@ class SignalingClient:
 
     async def _listen_members(self, stream: aiohttp.ClientResponse,
                               room_id: str, on_change: MembersCallback) -> None:
-        """Re-fetch and emit the sorted member list on every data event."""
+        """Read events until the stream ends (runs in a background task).
+
+        An event only tells us which part changed. Reading the whole list
+        again is simpler than applying the change ourselves.
+
+        Args:
+            stream: Stream opened by _open_stream().
+            room_id: The room.
+            on_change: Called with the complete list after every change.
+        """
         try:
             async for line in stream.content:
                 if line.strip() in (b"event: put", b"event: patch"):
@@ -220,7 +371,14 @@ class SignalingClient:
         """Emit each new incoming offer once.
 
         Offers are told apart by their ICE ufrag, not only by sender_id,
-        because a sender_id is reused after its owner leaves the room.
+        because a sender_id is reused after its owner leaves the room. The
+        ufrag is a random name that ICE creates for each connection.
+
+        Args:
+            stream: Stream opened by _open_stream().
+            room_id: The room.
+            my_id: Our own sender_id.
+            on_offer: Called with (sender_id, offer) for every new offer.
         """
         seen_offers: dict[int, str] = {}  # sender_id -> ufrag of last offer
         try:
@@ -242,7 +400,17 @@ class SignalingClient:
             stream.close()
 
     async def _request_with_etag(self, path: str) -> tuple[dict | None, str]:
-        """GET a Firebase node together with its ETag header."""
+        """Read a node together with its version tag.
+
+        Args:
+            path: The node to read.
+
+        Returns:
+            The decoded JSON (None if the node is empty) and the ETag.
+
+        Raises:
+            SignalingError: Firebase cannot be reached.
+        """
         try:
             async with self._get_session().get(
                 self._url(path),
@@ -256,7 +424,19 @@ class SignalingClient:
             raise SignalingError("Firebase request failed.") from error
 
     async def _conditional_put(self, path: str, body: dict, etag: str) -> int:
-        """PUT a node only if its server ETag still matches `etag`."""
+        """Write a node only if nobody has changed it since we read it.
+
+        Args:
+            path: The node to write.
+            body: The new content.
+            etag: Version tag returned by _request_with_etag().
+
+        Returns:
+            200 if the node was written, 412 if it had changed.
+
+        Raises:
+            SignalingError: Firebase cannot be reached.
+        """
         try:
             async with self._get_session().put(
                 self._url(path),
@@ -272,7 +452,19 @@ class SignalingClient:
             raise SignalingError("Firebase request failed.") from error
 
     async def _request(self, method: str, path: str, body: dict | None = None):
-        """Send one REST request and return the decoded JSON reply."""
+        """Send one REST request.
+
+        Args:
+            method: "GET", "PUT" or "DELETE".
+            path: The node to access.
+            body: JSON content, only for "PUT".
+
+        Returns:
+            The decoded JSON reply (None if the node is empty).
+
+        Raises:
+            SignalingError: Firebase cannot be reached or refuses the request.
+        """
         try:
             async with self._get_session().request(
                 method,
@@ -306,7 +498,7 @@ class SignalingClient:
 
     @staticmethod
     def _serialize_signal(desc: SignalDescription) -> dict:
-        """Convert a SignalDescription to a JSON-serializable dict."""
+        """Convert an offer or answer into a dict that can become JSON."""
         return {
             "ufrag": desc.ufrag,
             "password": desc.password,
@@ -315,7 +507,10 @@ class SignalingClient:
 
     @staticmethod
     def _deserialize_signal(data: dict) -> SignalDescription:
-        """Convert a Firebase signal dict back into a SignalDescription."""
+        """Convert a dict read from Firebase back into an offer or answer.
+
+        Firebase does not store empty lists, so "candidates" may be missing.
+        """
         return SignalDescription(
             ufrag=data["ufrag"],
             password=data["password"],
