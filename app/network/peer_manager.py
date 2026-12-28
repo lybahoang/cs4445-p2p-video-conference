@@ -57,7 +57,7 @@ class PeerManager:
             remaining = max(0.1, deadline - time.monotonic())
             await asyncio.wait_for(conn.connect(), remaining)
 
-            self._connections[remote_member.sender_id] = conn
+            await self._store_connection(remote_member.sender_id, conn)
             cand_type = self._selected_candidate_type(conn)
             elapsed_ms = (time.monotonic() - started) * 1000
             self._record_metric(
@@ -76,7 +76,7 @@ class PeerManager:
                 room_id, local_id, remote_member.sender_id,
                 elapsed_ms, "failed", "Signaling server unreachable", "")
             raise
-        except (asyncio.TimeoutError, OSError, ValueError, aioice.IceError) as error:
+        except (asyncio.TimeoutError, OSError, ValueError) as error:
             await conn.close()
             reason = (
                 "ICE connection timed out"
@@ -120,7 +120,7 @@ class PeerManager:
             remaining = max(0.1, deadline - time.monotonic())
             await asyncio.wait_for(conn.connect(), remaining)
 
-            self._connections[remote_id] = conn
+            await self._store_connection(remote_id, conn)
             cand_type = self._selected_candidate_type(conn)
             elapsed_ms = (time.monotonic() - started) * 1000
             self._record_metric(
@@ -131,6 +131,9 @@ class PeerManager:
                 status=PeerStatus.CONNECTED,
                 candidate_type=cand_type,
             )
+        except asyncio.CancelledError:
+            await conn.close()  # the peer left, or we are leaving the room
+            raise
         except Exception as error:
             await conn.close()
             reason = str(error) or error.__class__.__name__
@@ -143,6 +146,12 @@ class PeerManager:
                 status=PeerStatus.FAILED,
                 reason=reason,
             )
+
+    async def close_peer(self, remote_id: int) -> None:
+        """Close the connection to one peer, if there is one."""
+        conn = self._connections.pop(remote_id, None)
+        if conn:
+            await conn.close()
 
     async def close_all(self) -> None:
         """Close every open ICE socket and clear active connections."""
@@ -181,6 +190,15 @@ class PeerManager:
                     m.failure_reason,
                     m.candidate_type,
                 ])
+
+    async def _store_connection(
+        self, remote_id: int, conn: aioice.Connection
+    ) -> None:
+        """Track `conn`, closing any older connection to the same sender_id."""
+        old = self._connections.get(remote_id)
+        self._connections[remote_id] = conn
+        if old:
+            await old.close()
 
     def _record_metric(
         self,
@@ -226,6 +244,13 @@ class PeerManager:
 
     @staticmethod
     def _selected_candidate_type(conn: aioice.Connection) -> str:
-        """Return the selected local candidate type (e.g. host, srflx)."""
-        candidate = conn.get_default_candidate(1)
-        return candidate.type if candidate else "unknown"
+        """Return the remote candidate type of the pair that ICE selected.
+
+        "host" means the peer's own address was reached (e.g. same LAN);
+        "srflx" or "prflx" means its public NAT address was used. The local
+        side of a pair is always "host" in aioice, so it tells us nothing.
+        """
+        for pair in conn.get_statistics():
+            if pair.selected:
+                return pair.remote_candidate.type
+        return "unknown"

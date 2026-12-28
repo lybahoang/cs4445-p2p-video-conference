@@ -39,7 +39,8 @@ class RoomController:
         self._members: dict[int, Member] = {}
         self._peer_states: dict[int, PeerState] = {}
         self._on_peers_change: PeersCallback | None = None
-        self._offer_tasks: set[asyncio.Task] = set()
+        self._offer_tasks: dict[int, asyncio.Task] = {}  # by sender_id
+        self._close_tasks: set[asyncio.Task] = set()
 
     async def create_room(
         self,
@@ -161,10 +162,11 @@ class RoomController:
 
     async def leave_room(self) -> None:
         """Close all peer sockets and remove local membership/signaling data."""
-        for task in list(self._offer_tasks):
+        offer_tasks = list(self._offer_tasks.values())
+        for task in offer_tasks:
             task.cancel()
-        if self._offer_tasks:
-            await asyncio.gather(*self._offer_tasks, return_exceptions=True)
+        await asyncio.gather(
+            *offer_tasks, *self._close_tasks, return_exceptions=True)
         self._offer_tasks.clear()
 
         await self._peer_manager.close_all()
@@ -183,9 +185,25 @@ class RoomController:
     def _handle_members_change(
         self, members: list[Member], callback: MembersCallback
     ) -> None:
-        """Update cached member names and notify the UI."""
-        self._members = {m.sender_id: m for m in members}
+        """Update cached members, drop peers that left, and notify the UI."""
+        current = {m.sender_id: m for m in members}
+        left_ids = self._members.keys() - current.keys()
+        self._members = current
+        for sender_id in left_ids:
+            self._disconnect_peer(sender_id)
         callback(members)
+        if left_ids and self._on_peers_change:
+            self._on_peers_change(list(self._peer_states.values()))
+
+    def _disconnect_peer(self, sender_id: int) -> None:
+        """Forget a peer that left and close its connection in the background."""
+        self._peer_states.pop(sender_id, None)
+        offer_task = self._offer_tasks.pop(sender_id, None)
+        if offer_task:
+            offer_task.cancel()
+        task = asyncio.create_task(self._peer_manager.close_peer(sender_id))
+        self._close_tasks.add(task)
+        task.add_done_callback(self._close_tasks.discard)
 
     def _handle_incoming_offer(
         self, from_id: int, offer: SignalDescription
@@ -193,9 +211,18 @@ class RoomController:
         """Answer an offer from a newly joining participant in the background."""
         if not self.room or not self.local_member:
             return
+        previous = self._offer_tasks.get(from_id)
+        if previous:
+            previous.cancel()  # a newer offer replaces the unfinished one
         task = asyncio.create_task(self._answer_and_update(from_id, offer))
-        self._offer_tasks.add(task)
-        task.add_done_callback(self._offer_tasks.discard)
+        self._offer_tasks[from_id] = task
+        task.add_done_callback(
+            lambda done: self._forget_offer_task(from_id, done))
+
+    def _forget_offer_task(self, from_id: int, task: asyncio.Task) -> None:
+        """Drop a finished offer task unless a newer one replaced it."""
+        if self._offer_tasks.get(from_id) is task:
+            del self._offer_tasks[from_id]
 
     async def _answer_and_update(
         self, from_id: int, offer: SignalDescription
