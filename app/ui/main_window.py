@@ -2,6 +2,16 @@
 import asyncio
 
 from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QImage, QPixmap
+from PyQt6.QtWidgets import (QDialog, QDialogButtonBox, QFormLayout, QLabel,
+                             QLineEdit, QListWidget, QMainWindow, QMessageBox,
+                             QPushButton, QSizePolicy, QStackedWidget,
+                             QVBoxLayout, QWIDGETSIZE_MAX, QWidget)
+from qasync import asyncSlot
+
+from app.models import Member, MonitorInfo, PeerState, PeerStatus, ScreenFrame
+from app.room.room_controller import AllConnectionsFailedError, RoomController
+from app.services.screen_service import AlreadySharingError, ScreenCaptureError
 from PyQt6.QtWidgets import (QFormLayout, QHBoxLayout, QLabel, QLineEdit,
                              QListWidget, QMainWindow, QMessageBox,
                              QPlainTextEdit, QPushButton, QStackedWidget,
@@ -18,6 +28,57 @@ from app.signaling.signaling_client import (RoomFullError, RoomNotFoundError,
 from app.ui.video_grid import VideoGrid
 
 
+class _ScreenDisplay(QLabel):
+    """Displays a remote screen frame scaled to fit while keeping aspect ratio."""
+
+    def __init__(self) -> None:
+        """Create an empty dark viewing area that shrinks and grows freely."""
+        super().__init__()
+        self._pixmap: QPixmap | None = None
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setMinimumSize(1, 1)
+        self.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setStyleSheet("background-color: #1e1e1e;")
+
+    def set_frame(self, pixmap: QPixmap) -> None:
+        """Store and render a new frame scaled to the widget's current size.
+
+        Args:
+            pixmap: Decoded image of the remote peer's screen.
+        """
+        self._pixmap = pixmap
+        self._rescale()
+
+    def clear_frame(self) -> None:
+        """Discard the current frame and empty the viewing area."""
+        self._pixmap = None
+        self.clear()
+
+    def resizeEvent(self, event) -> None:
+        """Rescale the current frame when the window is resized."""
+        self._rescale()
+        super().resizeEvent(event)
+
+    def _rescale(self) -> None:
+        """Fit the cached pixmap inside this label without distorting it."""
+        if self._pixmap is None or self._pixmap.isNull():
+            return
+        size = self.size()
+        if size.width() <= 0 or size.height() <= 0:
+            return
+        # Scale in physical pixels and set DPR so HiDPI displays (125%/150%
+        # on Windows) render sharp pixels instead of upscaling a logical image.
+        dpr = self.devicePixelRatioF()
+        scaled = self._pixmap.scaled(
+            size * dpr,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        scaled.setDevicePixelRatio(dpr)
+        self.setPixmap(scaled)
+
+
 class MainWindow(QMainWindow):
     """Four pages: home, create form, join form, and meeting room."""
 
@@ -26,6 +87,10 @@ class MainWindow(QMainWindow):
         super().__init__()
         self._controller = controller
         self._controller.on_removed = self._on_removed
+        self._controller.screen.on_sharer_change = self._on_sharer_change
+        self._controller.screen.on_frame = self._on_screen_frame
+        self._controller.screen.on_error = self._on_screen_error
+        self._controller.screen.on_conflict = self._on_screen_conflict
         self._controller.camera.on_error = self._on_camera_error
         self._controller.audio.on_error = self._on_audio_error
         self._controller.audio.on_change = self._render_members
@@ -33,10 +98,14 @@ class MainWindow(QMainWindow):
         self._controller.on_chat_update = self._on_chat_update
         self._chat_messages: list[ChatMessage] = []  # oldest first
         self._leave_dialog: QMessageBox | None = None
+        self._monitor_dialog: QDialog | None = None
+        self._ui_tasks: set[asyncio.Task] = set()
+        self._active_sharer_id: int | None = None
         self._members_cache: list[Member] = []
         self._peer_states: dict[int, PeerState] = {}
         self.closed = asyncio.Event()  # main.py waits for this
         self.setWindowTitle("P2P Video Conference")
+        self.resize(1100, 760)
         self.resize(760, 640)  # must fit on a small laptop
         self._pages = QStackedWidget()
         self.setCentralWidget(self._pages)
@@ -101,6 +170,7 @@ class MainWindow(QMainWindow):
         return page
 
     def _build_room(self) -> QWidget:
+        """Page 3: title, Room ID, media status, screen view, members, buttons."""
         """Page 3: title, Room ID, videos, participants and the buttons."""
         """Page 3: room details, videos, participants, chat and buttons."""
         page = QWidget()
@@ -110,6 +180,14 @@ class MainWindow(QMainWindow):
         self._room_id = QLineEdit()
         self._room_id.setReadOnly(True)
         self._media_status = QLabel("Camera: Off | Microphone: Off")
+        self._screen_status = QLabel()
+        self._screen_status.setTextFormat(Qt.TextFormat.PlainText)
+        self._screen_status.hide()
+        self._screen_view = _ScreenDisplay()
+        self._screen_view.hide()
+        self._members = QListWidget()
+        self._share_btn = QPushButton("Share Screen")
+        self._share_btn.clicked.connect(self._on_share_clicked)
         self._videos = VideoGrid()
         self._controller.camera.on_frame = self._videos.show_frame
         self._members = QListWidget()
@@ -129,6 +207,14 @@ class MainWindow(QMainWindow):
             QLabel("Room ID"),
             self._room_id,
             self._media_status,
+            self._screen_status,
+            self._screen_view,
+            self._members,
+            self._share_btn,
+            self._leave_btn,
+        ):
+            layout.addWidget(widget)
+        layout.setStretchFactor(self._screen_view, 1)
         ):
             layout.addWidget(widget)
         layout.addWidget(self._videos, stretch=3)
@@ -394,9 +480,12 @@ class MainWindow(QMainWindow):
         self._leave_dialog = box
         box.open()
 
-    @asyncSlot(int)
-    async def _on_leave_answered(self, answer: int) -> None:
-        """Leave after 'Yes' (UC3 steps 3-11); do nothing after 'No' (A1).
+    def _on_leave_answered(self, answer: int) -> None:
+        """Read the leave dialog reply immediately before Qt deletes it.
+
+        @asyncSlot only schedules a coroutine for a later event-loop turn, so
+        clearing self._leave_dialog synchronously prevents _on_removed() from
+        calling reject() on a WA_DeleteOnClose dialog Qt has already deleted.
 
         Args:
             answer: The button that closed the question.
@@ -404,6 +493,11 @@ class MainWindow(QMainWindow):
         self._leave_dialog = None
         if answer != QMessageBox.StandardButton.Yes:
             return
+        self._close_monitor_dialog()
+        self._spawn_ui_task(self._leave_meeting())
+
+    async def _leave_meeting(self) -> None:
+        """Leave after 'Yes' (UC3 steps 3-11)."""
         self._leave_btn.setEnabled(False)
         self._camera_btn.setEnabled(False)
         self._mic_btn.setEnabled(False)
@@ -423,17 +517,245 @@ class MainWindow(QMainWindow):
         """Go home after the other participants removed us from the room."""
         if self._leave_dialog:
             self._leave_dialog.reject()  # the question is no longer relevant
+        self._close_monitor_dialog()
         self._go_home()
         self._show_error(
             "Disconnected",
             "You lost the connection to the meeting. You can join it again.")
 
+    @asyncSlot()
+    async def _on_share_clicked(self) -> None:
+        """Handle 'Share Screen' / 'Stop Sharing' (UC7 steps 1-2, 11)."""
+        if self._controller.screen.is_sharing:
+            self._share_btn.setEnabled(False)
+            try:
+                await self._controller.screen.stop()
+            finally:
+                self._share_btn.setEnabled(True)
+            return
+
+        sharer_id = self._controller.screen.current_sharer
+        if sharer_id is not None:
+            self._show_error(
+                "Screen sharing",
+                f"{self._member_name(sharer_id)} is already sharing their screen.")
+            return
+
+        self._share_btn.setEnabled(False)
+        try:
+            monitors = await self._controller.screen.list_monitors()
+        except ScreenCaptureError as error:
+            self._show_error("Screen sharing", str(error))
+            return
+        finally:
+            self._share_btn.setEnabled(True)
+
+        if self._controller.room is None:
+            return
+        sharer_id = self._controller.screen.current_sharer
+        if sharer_id is not None:
+            self._show_error(
+                "Screen sharing",
+                f"{self._member_name(sharer_id)} is already sharing their screen.")
+            return
+        if not monitors:
+            self._show_error(
+                "Screen sharing", "No monitor is available to share.")
+            return
+        self._open_monitor_dialog(monitors)
+
+    def _open_monitor_dialog(self, monitors: list[MonitorInfo]) -> None:
+        """Ask which whole monitor to share without blocking the event loop.
+
+        open() is used instead of exec() so qasync keeps processing PING/PONG
+        and incoming packets while the dialog is open.
+
+        Args:
+            monitors: Individual monitors returned by list_monitors().
+        """
+        self._close_monitor_dialog()
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Choose Monitor to Share")
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("Select a monitor to share:"))
+        picker = QListWidget()
+        for monitor in monitors:
+            picker.addItem(monitor.label)
+        picker.setCurrentRow(0)
+        layout.addWidget(picker)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        dialog.finished.connect(
+            lambda result: self._on_monitor_dialog_finished(
+                result, picker, monitors))
+        self._monitor_dialog = dialog
+        dialog.open()
+
+    def _on_monitor_dialog_finished(
+        self,
+        result: int,
+        picker: QListWidget,
+        monitors: list[MonitorInfo],
+    ) -> None:
+        """Read the selected monitor synchronously, then start sharing async.
+
+        @asyncSlot only schedules a coroutine to run on a later loop turn,
+        after WA_DeleteOnClose has already deleted the dialog and its
+        QListWidget. Reading `picker.currentRow()` here captures plain
+        MonitorInfo data while the widgets still exist.
+
+        Args:
+            result: QDialog.DialogCode value returned by the dialog.
+            picker: List widget displaying the monitor choices.
+            monitors: Monitors matching the rows in `picker`.
+        """
+        self._monitor_dialog = None
+        if result != QDialog.DialogCode.Accepted:
+            return
+        if self._controller.room is None:
+            return
+        row = picker.currentRow()
+        if not 0 <= row < len(monitors):
+            return
+        self._spawn_ui_task(self._start_screen_share(monitors[row]))
+
+    async def _start_screen_share(self, monitor: MonitorInfo) -> None:
+        """Start sharing `monitor` without referencing any dialog widgets.
+
+        Args:
+            monitor: Plain MonitorInfo chosen by the user.
+        """
+        if self._controller.room is None:
+            return
+        self._share_btn.setEnabled(False)
+        try:
+            await self._controller.screen.start(monitor.index)
+        except AlreadySharingError as error:
+            self._show_error(
+                "Screen sharing",
+                f"{self._member_name(error.sharer_id)} is already sharing "
+                "their screen.")
+        except ScreenCaptureError as error:
+            self._show_error("Screen sharing", str(error))
+        except Exception as error:
+            self._show_error(
+                "Screen sharing",
+                f"Could not start screen sharing: {error}")
+        finally:
+            self._share_btn.setEnabled(True)
+
+    def _spawn_ui_task(self, coro) -> None:
+        """Run an async UI action in the background and keep a reference to it."""
+        task = asyncio.create_task(coro)
+        self._ui_tasks.add(task)
+        task.add_done_callback(self._ui_tasks.discard)
+
+    def _close_monitor_dialog(self) -> None:
+        """Close the monitor selection dialog if it is currently open."""
+        if self._monitor_dialog is not None:
+            dialog = self._monitor_dialog
+            self._monitor_dialog = None
+            dialog.reject()
+
+    def _on_sharer_change(self, sharer_id: int | None) -> None:
+        """Update status text, button label, and shared-screen viewing area.
+
+        Args:
+            sharer_id: Active sharer's sender_id, or None if nobody shares.
+        """
+        self._active_sharer_id = sharer_id
+        local_id = (
+            self._controller.local_member.sender_id
+            if self._controller.local_member
+            else None
+        )
+        if sharer_id is None:
+            self._screen_status.clear()
+            self._screen_status.hide()
+            self._screen_view.clear_frame()
+            self._screen_view.hide()
+            self._members.setMaximumHeight(QWIDGETSIZE_MAX)
+            self._share_btn.setText("Share Screen")
+        elif sharer_id == local_id:
+            self._screen_status.setText("You are sharing your screen")
+            self._screen_status.show()
+            self._screen_view.clear_frame()
+            self._screen_view.hide()
+            self._members.setMaximumHeight(QWIDGETSIZE_MAX)
+            self._share_btn.setText("Stop Sharing")
+        else:
+            self._screen_status.setText(
+                f"{self._member_name(sharer_id)} is sharing their screen")
+            self._screen_status.show()
+            self._screen_view.show()
+            self._members.setMaximumHeight(110)
+            self._share_btn.setText("Share Screen")
+
+    def _on_screen_frame(self, sender_id: int, frame: ScreenFrame) -> None:
+        """Display one decoded remote screen frame while keeping aspect ratio.
+
+        Args:
+            sender_id: sender_id that produced the frame.
+            frame: Validated packed RGB image data.
+        """
+        if sender_id != self._active_sharer_id:
+            return
+        local_id = (
+            self._controller.local_member.sender_id
+            if self._controller.local_member
+            else None
+        )
+        if sender_id == local_id:
+            return
+        bytes_per_line = frame.width * 3
+        image = QImage(
+            frame.rgb_bytes,
+            frame.width,
+            frame.height,
+            bytes_per_line,
+            QImage.Format.Format_RGB888,
+        ).copy()
+        self._screen_view.set_frame(QPixmap.fromImage(image))
+
+    def _on_screen_error(self, message: str) -> None:
+        """Show a non-blocking warning when capture stops unexpectedly (E2)."""
+        self._show_error("Screen sharing", message)
+
+    def _on_screen_conflict(self, winner_id: int) -> None:
+        """Explain why local sharing stopped after a simultaneous start (E5)."""
+        self._show_error(
+            "Screen sharing",
+            f"{self._member_name(winner_id)} started sharing at the same "
+            "time, so your sharing was stopped.")
+
+    def _member_name(self, sender_id: int) -> str:
+        """Return the display name for `sender_id`, or a fallback label."""
+        for member in self._members_cache:
+            if member.sender_id == sender_id:
+                return member.name
+        return f"Peer {sender_id}"
+
     def _go_home(self) -> None:
         """Reset the room page and both forms, then show the home page."""
+        self._close_monitor_dialog()
         self._leave_btn.setEnabled(True)
         self._camera_btn.setEnabled(True)
         self._mic_btn.setEnabled(True)
         self._leave_btn.setText("Leave Meeting")
+        self._share_btn.setEnabled(True)
+        self._share_btn.setText("Share Screen")
+        self._active_sharer_id = None
+        self._screen_status.clear()
+        self._screen_status.hide()
+        self._screen_view.clear_frame()
+        self._screen_view.hide()
+        self._members.setMaximumHeight(QWIDGETSIZE_MAX)
         self._chat_input.setEnabled(True)
         self._chat_send.setEnabled(True)
         self._members_cache = []
@@ -524,6 +846,16 @@ class MainWindow(QMainWindow):
         """Update cached members and redraw the participant list."""
         self._members_cache = list(members)
         self._render_members()
+        local_id = (
+            self._controller.local_member.sender_id
+            if self._controller.local_member
+            else None
+        )
+        if (self._active_sharer_id is not None
+                and self._active_sharer_id != local_id):
+            self._screen_status.setText(
+                f"{self._member_name(self._active_sharer_id)} is sharing "
+                "their screen")
 
     def _show_peer_states(self, states: list[PeerState]) -> None:
         """Replace all peer connection statuses and redraw the list."""
