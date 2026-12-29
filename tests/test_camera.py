@@ -117,6 +117,37 @@ def test_unfinished_images_do_not_fill_the_memory():
     assert len(reassembler._unfinished) <= 3
 
 
+def test_metrics_count_dropped_images_and_ignore_time_with_camera_off(
+        tmp_path):
+    """The CSV file has the numbers for the report; two runs are added up."""
+    peer, path = Peer(2, [1]), tmp_path / "camera.csv"
+    jpeg = CameraService._capture(FakeCamera(), 0, threading.Event())[1]
+
+    def receive(seq, lost=False):
+        time.sleep(0.02)
+        for packet in fragments(seq, jpeg, timestamp=seq + 1)[lost:]:
+            peer.router.handle_data(1, packet.encode())
+
+    for seq in (65533, 65534):
+        receive(seq)
+    receive(65535, lost=True)
+    receive(0)  # seq starts again
+    peer.router.handle_data(1, Packet(
+        PacketType.MEDIA_STATE, 1, 0, 1, b"\x00").encode())
+    time.sleep(0.5)  # must not lower the rate
+    receive(1)
+    receive(2)
+    for _ in range(2):
+        peer.camera.forget(1)
+        peer.camera.export_metrics(path)
+        receive(9)
+    rows = path.read_text().splitlines()
+    assert len(rows) == 3 and rows[0].startswith("timestamp,local_sender_id")
+    fields = rows[1].split(",")
+    assert fields[1:5] == ["2", "1", "5", "1"]
+    assert float(fields[5]) > 20
+
+
 def test_split_limits():
     """frag_count has 1 byte, so 255 fragments are the maximum."""
     assert len(split(b"x" * MAX_DATA_SIZE)) == 255

@@ -11,10 +11,13 @@ Reading from a camera blocks, and it would freeze the window if it ran in the
 event loop. All camera work therefore runs in a worker thread.
 """
 import asyncio
+import csv
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, fields
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Callable
 
 import cv2
@@ -22,7 +25,8 @@ import numpy as np
 
 from app.config import (CAMERA_FPS, CAMERA_GRAB_PAUSE, CAMERA_HEIGHT,
                         CAMERA_INDEX, CAMERA_JPEG_QUALITY, CAMERA_MAX_FAILURES,
-                        CAMERA_RETRY_PAUSE, CAMERA_STOP_TIMEOUT, CAMERA_WIDTH)
+                        CAMERA_METRICS_CSV_PATH, CAMERA_RETRY_PAUSE,
+                        CAMERA_STOP_TIMEOUT, CAMERA_WIDTH)
 from app.protocol.fragmentation import Reassembler
 from app.protocol.packet import Packet, PacketType, is_newer
 from app.protocol.packet_router import PacketRouter
@@ -47,6 +51,54 @@ class VideoFrame:
     data: bytes
 
 
+@dataclass(frozen=True)
+class CameraMetric:
+    """How well we received the video of one peer, one row of the CSV file.
+
+    Attributes:
+        timestamp: When we stopped receiving from this peer (UTC).
+        local_sender_id: Our own sender_id.
+        remote_sender_id: The peer whose camera we watched.
+        images_shown: Images that arrived completely.
+        images_dropped: Images that were sent but lost or incomplete.
+        images_per_second: Average rate while the camera of the peer was on.
+    """
+    timestamp: str
+    local_sender_id: int
+    remote_sender_id: int
+    images_shown: int
+    images_dropped: int
+    images_per_second: str
+
+
+class ReceivedVideo:
+    """What we know about the incoming video of one peer."""
+
+    def __init__(self) -> None:
+        """Start before the first image."""
+        self.reassembler = Reassembler()
+        self._last_time: float | None = None  # of the previous image
+        self._intervals = 0    # number of measured gaps between two images
+        self._seconds = 0.0    # sum of these gaps
+
+    def count_image(self) -> None:
+        """Measure the time since the previous image."""
+        now = time.monotonic()
+        if self._last_time is not None:
+            self._intervals += 1
+            self._seconds += now - self._last_time
+        self._last_time = now
+
+    def pause(self) -> None:
+        """The camera is off, so this time must not lower the average."""
+        self._last_time = None
+
+    @property
+    def images_per_second(self) -> float:
+        """Average rate, or 0 if there were fewer than two images."""
+        return self._intervals / self._seconds if self._seconds else 0.0
+
+
 class CameraService:
     """Captures, sends, receives and decodes camera images."""
 
@@ -69,7 +121,8 @@ class CameraService:
         self._in_room = False  # the camera can only be on inside a room
         self._task: asyncio.Task | None = None
         self._stop = threading.Event()  # replaced by a new one in start()
-        self._reassemblers: dict[int, Reassembler] = {}  # by sender_id
+        self._videos: dict[int, ReceivedVideo] = {}  # by sender_id
+        self._metrics: list[CameraMetric] = []
         # When each peer last said "my camera is off" (its own timestamp).
         self._off_since: dict[int, int] = {}
         # Set by the UI. A frame of None means "camera off".
@@ -129,10 +182,21 @@ class CameraService:
     def forget(self, peer_id: int) -> None:
         """Forget a peer that left; its sender_id may get a new owner.
 
+        The numbers about its video are kept for export_metrics().
+
         Args:
             peer_id: sender_id of the peer.
         """
-        self._reassemblers.pop(peer_id, None)
+        video = self._videos.pop(peer_id, None)
+        if video and video.reassembler.completed:
+            self._metrics.append(CameraMetric(
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                local_sender_id=self._router.local_id,
+                remote_sender_id=peer_id,
+                images_shown=video.reassembler.completed,
+                images_dropped=video.reassembler.dropped,
+                images_per_second=f"{video.images_per_second:.2f}",
+            ))
         self._off_since.pop(peer_id, None)
         if self.on_frame:
             self.on_frame(peer_id, None)
@@ -143,8 +207,30 @@ class CameraService:
         Must run after the connections are closed. A packet that arrives
         later would otherwise be remembered again.
         """
-        self._reassemblers.clear()
-        self._off_since.clear()
+        for peer_id in {*self._videos, *self._off_since}:
+            self.forget(peer_id)
+
+    def export_metrics(self, filepath: str = CAMERA_METRICS_CSV_PATH) -> None:
+        """Add one row per received video to the CSV file. Older rows stay.
+
+        Args:
+            filepath: The CSV file.
+        """
+        if not self._metrics:
+            return
+        is_new = not Path(filepath).exists()
+        try:
+            with open(filepath, "a", newline="", encoding="utf-8") as file:
+                writer = csv.DictWriter(
+                    file, [field.name for field in fields(CameraMetric)])
+                if is_new:
+                    writer.writeheader()
+                writer.writerows(asdict(metric) for metric in self._metrics)
+        except OSError as error:
+            # For example, the file is still open in Excel.
+            print(f"Could not save {filepath}: {error}")
+            return
+        self._metrics.clear()
 
     async def _run(self, stop: threading.Event, opened: asyncio.Future) -> None:
         """Own the camera from opening to releasing (background task).
@@ -253,8 +339,12 @@ class CameraService:
         if off_since is not None and not is_newer(
                 packet.timestamp, off_since, 32):
             return  # a late packet from before the camera was switched off
-        jpeg = self._reassemblers.setdefault(peer_id, Reassembler()).add(packet)
-        frame = self._decode(jpeg) if jpeg else None
+        video = self._videos.setdefault(peer_id, ReceivedVideo())
+        jpeg = video.reassembler.add(packet)
+        if not jpeg:
+            return  # not complete yet, or too old
+        video.count_image()
+        frame = self._decode(jpeg)
         if frame and self.on_frame:
             self.on_frame(peer_id, frame)
 
@@ -272,6 +362,8 @@ class CameraService:
             self._off_since.pop(peer_id, None)
             return
         self._off_since[peer_id] = timestamp
+        if peer_id in self._videos:
+            self._videos[peer_id].pause()
         if self.on_frame:
             self.on_frame(peer_id, None)
 

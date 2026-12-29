@@ -41,6 +41,8 @@ class Reassembler:
         """Start without any fragments."""
         self._unfinished: dict[int, dict[int, bytes]] = {}  # seq -> pieces
         self._last_seq: int | None = None  # newest image that was completed
+        self.completed = 0  # number of images that were put together
+        self.dropped = 0    # number of images that we missed
 
     def add(self, packet: Packet) -> bytes | None:
         """Store one fragment.
@@ -67,6 +69,10 @@ class Reassembler:
                 del self._unfinished[next(iter(self._unfinished))]
             return None
 
+        if self._last_seq is not None:
+            # Every number that was skipped is an image we did not get.
+            self.dropped += (seq - self._last_seq - 1) % 2**16
+        self.completed += 1
         self._last_seq = seq
         self._unfinished = {
             s: p for s, p in self._unfinished.items() if is_newer(s, seq, 16)}

@@ -1,4 +1,4 @@
-# P2P Video Conference (UC1: Create, UC2: Join, UC3: Leave a Meeting, Camera, UC5: Microphone)
+# P2P Video Conference (UC1: Create, UC2: Join, UC3: Leave, UC4: Chat, UC5: Microphone, UC6: Camera)
 
 ## Setup (Python 3.11+)
     python -m venv .venv
@@ -22,6 +22,7 @@ In the Firebase console, create a Realtime Database and set these rules
     app/network     PeerManager: ICE connections (UDP) to other peers
     app/protocol    packet format and PacketRouter
     app/services    PresenceService: LEAVE, PING/PONG, 6-second timeout
+                    ChatService: CHAT, ACK, resending lost messages
                     CameraService: capture, JPEG, send, receive
                     MediaStateService: tells peers which media are on
                     AudioService: microphone, mixing, speaker
@@ -42,4 +43,5 @@ How well we heard each person is saved in audio_metrics.csv when the app closes.
 ## Not done yet
 Reconnecting the Firebase listeners after a network failure. All participants
 must run a version with UC3: older versions do not answer PING and are removed
-from the room after 6 seconds.
+from the room after 6 seconds. Chat needs UC4 on both sides: a version without
+it does not send ACK, so its user is shown as "not delivered".

@@ -16,6 +16,7 @@ async def run() -> None:
     """Show the window, wait until it is closed, then release resources."""
     signaling = SignalingClient(load_database_url())
     peer_manager = PeerManager()
+    peer_manager.start_nat_detection()
     controller = RoomController(signaling, peer_manager)
     window = MainWindow(controller)
     window.show()
@@ -27,6 +28,7 @@ async def run() -> None:
         controller.audio.export_metrics()  # UC5
         # Last, so that attempts stopped by leave_room() are included.
         peer_manager.export_metrics()
+        controller.camera.export_metrics()
 
 
 if __name__ == "__main__":

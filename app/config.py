@@ -37,6 +37,7 @@ CAMERA_STOP_TIMEOUT = 2       # seconds to wait for a camera that hangs
 CAMERA_GRAB_PAUSE = 0.005     # seconds between two reads of the camera
 CAMERA_MAX_FAILURES = 10      # failed reads in a row before we give up
 CAMERA_RETRY_PAUSE = 0.05     # seconds to wait after a failed read
+CAMERA_METRICS_CSV_PATH = "camera_metrics.csv"
 MEDIA_STATE_INTERVAL = 2      # seconds between two MEDIA_STATE packets
 
 # UC5: microphone. 20 ms of sound = 320 numbers = 640 bytes, so one piece fits
@@ -48,6 +49,10 @@ AUDIO_MAX_PIECES = 10         # more than this (200 ms) -> skip old sound
 MICROPHONE_TIMEOUT = 2        # seconds without data -> turn the microphone off
 AUDIO_CLOSE_TIMEOUT = 2       # seconds to wait for a sound driver that hangs
 AUDIO_METRICS_CSV_PATH = "audio_metrics.csv"
+# UC4: chat. The waiting times are 0.5, 1, 2, 2 and 2 seconds.
+CHAT_ACK_TIMEOUT = 0.5        # seconds to wait for the first ACK
+CHAT_MAX_ACK_TIMEOUT = 2      # the time doubles per attempt, up to this limit
+CHAT_MAX_ATTEMPTS = 5         # then the message counts as not delivered
 
 
 def load_database_url() -> str:

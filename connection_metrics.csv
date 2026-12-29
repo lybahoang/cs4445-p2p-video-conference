@@ -1,2 +1,5 @@
-timestamp,room_id,local_sender_id,remote_sender_id,connection_time_ms,result,failure_reason,candidate_type
-2026-12-28T09:07:27.452277+00:00,2efdabd3cb9949a9b58e534f5e745299,1,2,5235.61,success,,host
+timestamp,room_id,local_sender_id,remote_sender_id,connection_time_ms,result,failure_reason,candidate_type,local_nat_type,remote_nat_type
+2026-12-29T07:24:05.477746+00:00,c650945326314bba9a93ede03aae31da,2,1,734.95,success,,host,unknown,unknown
+2026-12-29T07:49:47.891911+00:00,a2b8d4fce36b404f9d1df6c3505274a9,1,2,366.79,success,,host,symmetric,symmetric
+2026-12-29T08:03:01.937036+00:00,64b8b9a0d1bc40aabbaf414991556d93,1,2,14995.57,failed,ICE connection timed out,,symmetric,cone
+2026-12-29T08:20:50.066868+00:00,847d99519a9c4c7fbfdeb3e8d2b9cc20,1,2,15002.11,failed,ICE connection timed out,,symmetric,cone
