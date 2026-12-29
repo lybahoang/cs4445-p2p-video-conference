@@ -26,6 +26,11 @@ LEAVE_TIMEOUT = 10            # seconds allowed for removing our Firebase data
 LEFTOVER_DELAY = 12
 LEFTOVER_RETRY_INTERVAL = 5   # seconds between attempts to remove it for them
 
+# UC4: chat. The waiting times are 0.5, 1, 2, 2 and 2 seconds.
+CHAT_ACK_TIMEOUT = 0.5        # seconds to wait for the first ACK
+CHAT_MAX_ACK_TIMEOUT = 2      # the time doubles per attempt, up to this limit
+CHAT_MAX_ATTEMPTS = 5         # then the message counts as not delivered
+
 
 def load_database_url() -> str:
     """Read the Firebase database URL from the environment or the .env file.
