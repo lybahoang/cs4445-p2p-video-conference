@@ -40,6 +40,15 @@ CAMERA_RETRY_PAUSE = 0.05     # seconds to wait after a failed read
 CAMERA_METRICS_CSV_PATH = "camera_metrics.csv"
 MEDIA_STATE_INTERVAL = 2      # seconds between two MEDIA_STATE packets
 
+# UC5: microphone. 20 ms of sound = 320 numbers = 640 bytes, so one piece fits
+# into one packet. That makes 50 packets per second for every other person.
+AUDIO_SAMPLE_RATE = 16000     # numbers per second, enough for clear speech
+AUDIO_PIECE_SAMPLES = 320     # 20 ms
+AUDIO_WAIT_PIECES = 3         # 60 ms in the queue before we start to play
+AUDIO_MAX_PIECES = 10         # more than this (200 ms) -> skip old sound
+MICROPHONE_TIMEOUT = 2        # seconds without data -> turn the microphone off
+AUDIO_CLOSE_TIMEOUT = 2       # seconds to wait for a sound driver that hangs
+AUDIO_METRICS_CSV_PATH = "audio_metrics.csv"
 # UC4: chat. The waiting times are 0.5, 1, 2, 2 and 2 seconds.
 CHAT_ACK_TIMEOUT = 0.5        # seconds to wait for the first ACK
 CHAT_MAX_ACK_TIMEOUT = 2      # the time doubles per attempt, up to this limit

@@ -6,6 +6,7 @@ RoomController is the coordinator between the other layers:
                             ->  PeerManager      (UDP connection to each peer)
                             ->  PresenceService  (is each peer still there?)
                             ->  CameraService    (stopped when we leave)
+                            ->  AudioService     (microphone and speaker)
                             ->  ChatService      (messages to each peer)
 
 It never calls the UI directly. Instead, the UI passes in functions
@@ -21,6 +22,7 @@ from app.models import (ChatMessage, Member, PeerState, PeerStatus, Room,
                         SignalDescription)
 from app.network.peer_manager import PeerManager
 from app.protocol.packet_router import PacketRouter
+from app.services.audio_service import AudioService
 from app.services.camera_service import CameraService
 from app.services.media_state_service import MediaStateService
 from app.services.chat_service import ChatCallback, ChatService
@@ -81,6 +83,9 @@ class RoomController:
             self._router, lambda: self._presence.watched_ids)
         # The UI switches the camera on and off and receives the images.
         self.camera = CameraService(
+            self._router, self._media_state,
+            lambda: self._presence.watched_ids)
+        self.audio = AudioService(
             self._router, self._media_state,
             lambda: self._presence.watched_ids)
         # UC4: set by the UI. The first is called for each message from
@@ -155,6 +160,7 @@ class RoomController:
         self._router.local_id = creator.sender_id
         self._media_state.start()
         self.camera.enter_room()
+        await self.audio.enter_room()
         return room
 
     async def join_room(
@@ -231,6 +237,7 @@ class RoomController:
                 self._peer_states.setdefault(sender_id, state)
         self._media_state.start()
         self.camera.enter_room()
+        await self.audio.enter_room()
         return self.room, list(self._peer_states.values())
 
     async def leave_room(self) -> bool:
@@ -398,10 +405,13 @@ class RoomController:
             True unless some of our data may still be on Firebase.
         """
         # Step 4: stop reacting to events from the room, including connections
+        # that are still being set up. Screen sharing must also be stopped
+        # here once it exists.
         # that are still being set up. Microphone and screen sharing must also
         # be stopped here once they exist.
         self._chat.stop()
         await self.camera.leave_room()
+        await self.audio.leave_room()
         await self._signaling.stop_listening()
         tasks = [*self._offer_tasks.values(), *self._leftover_tasks.values()]
         for task in tasks:
@@ -417,6 +427,7 @@ class RoomController:
         # No more packets can arrive now. Other people will have the same
         # sender_ids in the next room, so forget what we know about them.
         self.camera.forget_all()
+        self.audio.forget_all()
         self._media_state.stop()
 
         # Steps 8-10: remove our data from Firebase.
@@ -604,6 +615,7 @@ class RoomController:
             sender_id: The peer that left.
         """
         self.camera.forget(sender_id)
+        self.audio.forget(sender_id)
         self._media_state.forget(sender_id)
 
     def _handle_incoming_offer(
