@@ -85,6 +85,23 @@ class Packet:
                    data[HEADER.size:], frag_index, frag_count)
 
 
+def is_newer(value: int, reference: int, bits: int) -> bool:
+    """Compare two counters that start again from 0 after their maximum.
+
+    Example with 16 bits: 2 is newer than 65534, because the way forward from
+    65534 to 2 (4 steps) is shorter than the way back.
+
+    Args:
+        value: The seq or timestamp to check.
+        reference: The seq or timestamp to compare with.
+        bits: Size of the header field: 16 for seq, 32 for timestamp.
+
+    Returns:
+        True if `value` comes after `reference`; False if equal or older.
+    """
+    return 0 < (value - reference) % 2**bits < 2**(bits - 1)
+
+
 def current_timestamp() -> int:
     """Return the current time in milliseconds, cut to the 4-byte field."""
     return int(time.time() * 1000) % 2**32
