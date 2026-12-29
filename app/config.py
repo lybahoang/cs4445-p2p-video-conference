@@ -40,6 +40,11 @@ CAMERA_RETRY_PAUSE = 0.05     # seconds to wait after a failed read
 CAMERA_METRICS_CSV_PATH = "camera_metrics.csv"
 MEDIA_STATE_INTERVAL = 2      # seconds between two MEDIA_STATE packets
 
+# UC4: chat. The waiting times are 0.5, 1, 2, 2 and 2 seconds.
+CHAT_ACK_TIMEOUT = 0.5        # seconds to wait for the first ACK
+CHAT_MAX_ACK_TIMEOUT = 2      # the time doubles per attempt, up to this limit
+CHAT_MAX_ATTEMPTS = 5         # then the message counts as not delivered
+
 
 def load_database_url() -> str:
     """Read the Firebase database URL from the environment or the .env file.

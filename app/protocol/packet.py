@@ -25,7 +25,10 @@ MAX_PAYLOAD_SIZE = MAX_PACKET_SIZE - HEADER.size
 
 
 class PacketType(IntEnum):
-    """All payload types of the protocol. UC3 uses PING, PONG and LEAVE."""
+    """All payload types of the protocol.
+
+    UC3 uses PING, PONG and LEAVE. UC4 uses CHAT and ACK.
+    """
     CHAT = 1
     ACK = 2
     PING = 3
@@ -100,6 +103,24 @@ def is_newer(value: int, reference: int, bits: int) -> bool:
         True if `value` comes after `reference`; False if equal or older.
     """
     return 0 < (value - reference) % 2**bits < 2**(bits - 1)
+
+
+def is_newer_seq(seq: int, previous: int) -> bool:
+    """Tell whether `seq` was created after `previous`.
+
+    seq has only 2 bytes: after 65535 it starts again at 0, so a simple
+    `seq > previous` would be wrong at that moment. Think of a clock face:
+    we count the steps forward from `previous` to `seq`. Less than half a
+    turn means that `seq` is newer; otherwise it is older.
+
+    Args:
+        seq: Sequence number of the packet that has just arrived.
+        previous: Sequence number to compare it with.
+
+    Returns:
+        True if `seq` is newer, False if it is equal or older.
+    """
+    return 0 < (seq - previous) % 2**16 < 2**15
 
 
 def current_timestamp() -> int:

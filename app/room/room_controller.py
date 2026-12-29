@@ -6,6 +6,7 @@ RoomController is the coordinator between the other layers:
                             ->  PeerManager      (UDP connection to each peer)
                             ->  PresenceService  (is each peer still there?)
                             ->  CameraService    (stopped when we leave)
+                            ->  ChatService      (messages to each peer)
 
 It never calls the UI directly. Instead, the UI passes in functions
 ("callbacks") that the controller calls when something changes.
@@ -16,12 +17,13 @@ from typing import Callable
 
 from app.config import (LEAVE_TIMEOUT, LEFTOVER_DELAY, LEFTOVER_RETRY_INTERVAL,
                         MAX_NAME_LENGTH, MAX_TITLE_LENGTH, ROOM_ID_PATTERN)
-from app.models import (Member, PeerState, PeerStatus, Room,
+from app.models import (ChatMessage, Member, PeerState, PeerStatus, Room,
                         SignalDescription)
 from app.network.peer_manager import PeerManager
 from app.protocol.packet_router import PacketRouter
 from app.services.camera_service import CameraService
 from app.services.media_state_service import MediaStateService
+from app.services.chat_service import ChatCallback, ChatService
 from app.services.presence_service import PresenceService
 from app.signaling.signaling_client import (MembersCallback, SignalingClient,
                                             SignalingError)
@@ -46,7 +48,7 @@ class AllConnectionsFailedError(Exception):
 
 
 class RoomController:
-    """Coordinates room actions for UC1 (Create), UC2 (Join) and UC3 (Leave)."""
+    """Coordinates UC1 (Create), UC2 (Join), UC3 (Leave) and UC4 (Chat)."""
 
     def __init__(
         self, signaling: SignalingClient, peer_manager: PeerManager
@@ -81,6 +83,15 @@ class RoomController:
         self.camera = CameraService(
             self._router, self._media_state,
             lambda: self._presence.watched_ids)
+        # UC4: set by the UI. The first is called for each message from
+        # another participant, the second when the delivery of one of our own
+        # messages makes progress.
+        self.on_chat_message: ChatCallback | None = None
+        self.on_chat_update: ChatCallback | None = None
+        self._chat = ChatService(
+            self._router,
+            on_message=self._handle_chat_message,
+            on_delivery_change=self._handle_chat_update)
         # Background work. We keep references so that we can cancel it, and
         # because asyncio may drop a task that nobody refers to.
         self._join_task: asyncio.Task | None = None
@@ -236,6 +247,45 @@ class RoomController:
         # shield(): if our caller is cancelled, the clean-up still finishes.
         return await asyncio.shield(self._start_leaving(update_server=True))
 
+    def send_chat(self, text: str) -> ChatMessage:
+        """Run use case UC4: Send a chat message to the room (steps 2-4).
+
+        It returns before the message has been delivered; on_chat_update
+        reports the progress.
+
+        Args:
+            text: The message typed by the user.
+
+        Returns:
+            The message, to be shown in our own chat.
+
+        Raises:
+            ValueError: The text is empty or too long (E1).
+            NoRecipientError: No participant is connected (E2).
+        """
+        if not self.room or not self.local_member:
+            raise RuntimeError("You are not in a room.")
+        others = [m for m in self.members if m != self.local_member]
+        return self._chat.send(self.local_member, text, others)
+
+    def _handle_chat_message(self, message: ChatMessage) -> None:
+        """Pass a message from another participant to the UI (UC4 step 6).
+
+        Args:
+            message: The received message.
+        """
+        if self.on_chat_message:
+            self.on_chat_message(message)
+
+    def _handle_chat_update(self, message: ChatMessage) -> None:
+        """Tell the UI about the delivery of our own message (UC4 step 7).
+
+        Args:
+            message: The message whose delivery has changed.
+        """
+        if self.on_chat_update:
+            self.on_chat_update(message)
+
     def _start_leaving(self, update_server: bool) -> asyncio.Task:
         """Leave in a background task, or return the one already running.
 
@@ -331,6 +381,7 @@ class RoomController:
         if state.status == PeerStatus.CONNECTED:
             # Watch at once: the other attempts may take many more seconds.
             self._presence.watch(peer.sender_id)
+            self._chat.add_peer(peer)
         return state
 
     async def _abandon_room(self, update_server: bool = True) -> bool:
@@ -349,6 +400,7 @@ class RoomController:
         # Step 4: stop reacting to events from the room, including connections
         # that are still being set up. Microphone and screen sharing must also
         # be stopped here once they exist.
+        self._chat.stop()
         await self.camera.leave_room()
         await self._signaling.stop_listening()
         tasks = [*self._offer_tasks.values(), *self._leftover_tasks.values()]
@@ -536,6 +588,7 @@ class RoomController:
         """
         self._presence.unwatch(sender_id)
         self._forget_media(sender_id)
+        self._chat.remove_peer(sender_id)
         self._peer_states.pop(sender_id, None)
         offer_task = self._offer_tasks.pop(sender_id, None)
         if offer_task:
@@ -608,11 +661,13 @@ class RoomController:
             offer,
             self._signaling,
         )
+        # PeerManager only knows the sender_id; add the real display name.
+        member = self._members.get(from_id, state.member)
         if state.status == PeerStatus.CONNECTED:
             self._presence.watch(from_id)
-        # PeerManager only knows the sender_id; add the real display name.
+            self._chat.add_peer(member)
         self._peer_states[from_id] = PeerState(
-            member=self._members.get(from_id, state.member),
+            member=member,
             status=state.status,
             reason=state.reason,
             candidate_type=state.candidate_type,

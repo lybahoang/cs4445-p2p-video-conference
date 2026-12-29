@@ -4,12 +4,14 @@ import asyncio
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (QFormLayout, QHBoxLayout, QLabel, QLineEdit,
                              QListWidget, QMainWindow, QMessageBox,
-                             QPushButton, QStackedWidget, QVBoxLayout, QWidget)
+                             QPlainTextEdit, QPushButton, QStackedWidget,
+                             QVBoxLayout, QWidget)
 from qasync import asyncSlot
 
-from app.models import Member, PeerState, PeerStatus
+from app.models import ChatMessage, Member, PeerState, PeerStatus
 from app.room.room_controller import AllConnectionsFailedError, RoomController
 from app.services.camera_service import CameraError
+from app.services.chat_service import NoRecipientError
 from app.signaling.signaling_client import (RoomFullError, RoomNotFoundError,
                                             SignalingError)
 from app.ui.video_grid import VideoGrid
@@ -24,12 +26,15 @@ class MainWindow(QMainWindow):
         self._controller = controller
         self._controller.on_removed = self._on_removed
         self._controller.camera.on_error = self._on_camera_error
+        self._controller.on_chat_message = self._add_chat_message
+        self._controller.on_chat_update = self._on_chat_update
+        self._chat_messages: list[ChatMessage] = []  # oldest first
         self._leave_dialog: QMessageBox | None = None
         self._members_cache: list[Member] = []
         self._peer_states: dict[int, PeerState] = {}
         self.closed = asyncio.Event()  # main.py waits for this
         self.setWindowTitle("P2P Video Conference")
-        self.resize(720, 640)
+        self.resize(760, 640)  # must fit on a small laptop
         self._pages = QStackedWidget()
         self.setCentralWidget(self._pages)
         for page in (
@@ -93,7 +98,7 @@ class MainWindow(QMainWindow):
         return page
 
     def _build_room(self) -> QWidget:
-        """Page 3: title, Room ID, videos, participants, Camera and Leave."""
+        """Page 3: room details, videos, participants, chat and buttons."""
         page = QWidget()
         layout = QVBoxLayout(page)
         self._room_title = QLabel()
@@ -104,11 +109,15 @@ class MainWindow(QMainWindow):
         self._videos = VideoGrid()
         self._controller.camera.on_frame = self._videos.show_frame
         self._members = QListWidget()
-        self._members.setMaximumHeight(110)
         self._camera_btn = QPushButton("Turn camera on")
         self._camera_btn.clicked.connect(self._on_camera_clicked)
         self._leave_btn = QPushButton("Leave Meeting")
         self._leave_btn.clicked.connect(self._on_leave_clicked)
+        middle = QWidget()  # participants on the left, chat on the right
+        columns = QHBoxLayout(middle)
+        columns.setContentsMargins(0, 0, 0, 0)
+        columns.addWidget(self._members, stretch=2)
+        columns.addWidget(self._build_chat(), stretch=3)
         for widget in (
             self._room_title,
             QLabel("Room ID"),
@@ -116,13 +125,39 @@ class MainWindow(QMainWindow):
             self._media_status,
         ):
             layout.addWidget(widget)
-        layout.addWidget(self._videos, stretch=1)  # takes all free space
-        layout.addWidget(self._members)
+        layout.addWidget(self._videos, stretch=3)
+        layout.addWidget(middle, stretch=1)
         buttons = QHBoxLayout()
         buttons.addWidget(self._camera_btn)
         buttons.addWidget(self._leave_btn)
         layout.addLayout(buttons)
         return page
+
+    def _build_chat(self) -> QWidget:
+        """Build the chat panel of page 3: messages, input and Send (UC4)."""
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        # Messages come from other people. A plain text widget shows HTML tags
+        # as normal characters instead of interpreting them.
+        self._chat_view = QPlainTextEdit()
+        self._chat_view.setReadOnly(True)
+        self._chat_view.setPlaceholderText("No messages yet")
+        self._chat_error = QLabel()
+        self._chat_error.setWordWrap(True)
+        self._chat_error.setStyleSheet("color: #c0392b;")
+        self._chat_input = QLineEdit()
+        self._chat_input.setPlaceholderText("Type a message")
+        self._chat_input.returnPressed.connect(self._on_send_chat)
+        self._chat_send = QPushButton("Send")
+        self._chat_send.clicked.connect(self._on_send_chat)
+        row = QHBoxLayout()
+        row.addWidget(self._chat_input)
+        row.addWidget(self._chat_send)
+        layout.addWidget(self._chat_view)
+        layout.addWidget(self._chat_error)
+        layout.addLayout(row)
+        return panel
 
     @asyncSlot()
     async def _on_create(self) -> None:
@@ -228,6 +263,77 @@ class MainWindow(QMainWindow):
             f"Camera: {'On' if is_on else 'Off'} | Microphone: Off")
         self._camera_btn.setText(f"Turn camera {'off' if is_on else 'on'}")
 
+    def _on_send_chat(self) -> None:
+        """Run UC4 when the user presses 'Send' or Enter.
+
+        send_chat() does not wait for the network, so this can be a normal
+        function instead of a coroutine.
+        """
+        self._chat_error.clear()
+        try:
+            message = self._controller.send_chat(self._chat_input.text())
+        except (ValueError, NoRecipientError) as error:
+            # E1, E2: keep the text so that the user can correct or resend it.
+            self._chat_error.setText(str(error))
+            return
+        self._chat_input.clear()
+        self._add_chat_message(message)
+
+    def _add_chat_message(self, message: ChatMessage) -> None:
+        """Add a message at the end of the chat (UC4 steps 3 and 6).
+
+        Args:
+            message: Our own message, or one from another participant.
+        """
+        self._chat_messages.append(message)
+        self._render_chat()
+
+    def _on_chat_update(self, _message: ChatMessage) -> None:
+        """Redraw the chat after a delivery status has changed (step 7)."""
+        self._render_chat()
+
+    def _render_chat(self) -> None:
+        """Show all messages, one line each.
+
+        The view follows new messages only if the user is already at the end.
+        Otherwise they are reading older messages, so it must not move.
+        """
+        bar = self._chat_view.verticalScrollBar()
+        position, at_end = bar.value(), bar.value() == bar.maximum()
+        self._chat_view.setPlainText(
+            "\n".join(self._chat_line(m) for m in self._chat_messages))
+        bar.setValue(bar.maximum() if at_end else position)
+
+    def _chat_line(self, message: ChatMessage) -> str:
+        """Describe one message, and its delivery if it is our own.
+
+        Args:
+            message: The message.
+
+        Returns:
+            For example "14:05 An (You): Hello [delivered]".
+        """
+        # Without line breaks, nobody can fake a line from somebody else.
+        text = " ".join(message.text.splitlines())
+        start = f"{message.time:%H:%M} {message.sender.name}"
+        if message.sender != self._controller.local_member:
+            return f"{start}: {text}"
+        if message.not_delivered_to:
+            names = ", ".join(m.name for m in message.not_delivered_to)
+            status = f"not delivered to {names}"
+        elif message.waiting_for:
+            status = "sending..."
+        else:
+            status = "delivered"
+        return f"{start} (You): {text} [{status}]"
+
+    def _reset_chat(self) -> None:
+        """Forget all messages; they exist only while we are in the room."""
+        self._chat_messages = []
+        self._chat_view.clear()
+        self._chat_error.clear()
+        self._chat_input.clear()
+
     def _on_leave_clicked(self) -> None:
         """Ask for confirmation (UC3 steps 1-2).
 
@@ -257,6 +363,8 @@ class MainWindow(QMainWindow):
         self._leave_btn.setEnabled(False)
         self._camera_btn.setEnabled(False)
         self._leave_btn.setText("Leaving...")
+        self._chat_input.setEnabled(False)
+        self._chat_send.setEnabled(False)
         server_updated = await self._controller.leave_room()
         self._go_home()
         if not server_updated:
@@ -280,6 +388,8 @@ class MainWindow(QMainWindow):
         self._leave_btn.setEnabled(True)
         self._camera_btn.setEnabled(True)
         self._leave_btn.setText("Leave Meeting")
+        self._chat_input.setEnabled(True)
+        self._chat_send.setEnabled(True)
         self._members_cache = []
         self._peer_states = {}
         self._members.clear()
@@ -322,6 +432,9 @@ class MainWindow(QMainWindow):
         self._join_room_id.clear()
         self._join_name.clear()
         self._join_error.clear()
+        # A peer that was already connected may have written to us while we
+        # were still joining, so a failed join must clear the chat as well.
+        self._reset_chat()
         self._pages.setCurrentIndex(0)
 
     def _set_create_form_enabled(self, enabled: bool) -> None:

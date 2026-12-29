@@ -1,5 +1,6 @@
 """Plain data objects shared by all layers."""
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import Enum
 
 
@@ -57,6 +58,30 @@ class PeerState:
     status: PeerStatus
     reason: str = ""
     candidate_type: str = ""
+
+
+@dataclass(eq=False)
+class ChatMessage:
+    """One chat message, sent by us or by another participant (UC4).
+
+    Unlike the other classes it is not frozen: ChatService updates the two
+    lists while the message is being delivered. A received message leaves
+    them empty. eq=False: two messages with the same text are different.
+
+    Attributes:
+        sender: Who wrote the message.
+        text: The message.
+        time: When it was sent or received, by the clock of this computer.
+            The clocks of two computers may differ, so the sender's time is
+            not used.
+        waiting_for: Peers that have not acknowledged the message yet.
+        not_delivered_to: Peers that probably did not get the message.
+    """
+    sender: Member
+    text: str
+    time: datetime = field(default_factory=datetime.now)
+    waiting_for: list[Member] = field(default_factory=list)
+    not_delivered_to: list[Member] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
