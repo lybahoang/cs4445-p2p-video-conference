@@ -41,6 +41,7 @@ class SignalDescription:
     ufrag: str
     password: str
     candidates: list[str] = field(default_factory=list)
+    nat_type: str = "unknown"  # NAT type of the sender
 
 
 @dataclass(frozen=True)
@@ -95,3 +96,5 @@ class ConnectionMetric:
     result: str
     failure_reason: str
     candidate_type: str
+    local_nat_type: str = "unknown"
+    remote_nat_type: str = "unknown"

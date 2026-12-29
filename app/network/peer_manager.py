@@ -19,14 +19,16 @@ directly, so those are swapped through Firebase first: the "offer" and the
 "answer". After that, no media or chat passes through Firebase (BR5).
 """
 import asyncio
-import csv
 import time
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Callable
 
 import aioice
 
 from app.config import ICE_TIMEOUT, METRICS_CSV_PATH, STUN_SERVER
+from app.metrics_csv import append_metrics
+from app.network.nat import detect_nat_type
 from app.models import (ConnectionMetric, Member, PeerState, PeerStatus,
                         SignalDescription)
 from app.signaling.signaling_client import SignalingClient, SignalingError
@@ -48,9 +50,26 @@ class PeerManager:
         self._connections: dict[int, aioice.Connection] = {}  # by sender_id
         self._receivers: dict[int, asyncio.Task] = {}  # by sender_id
         self._metrics: list[ConnectionMetric] = []
+        self._nat_type = "unknown"  # our own
+        self._remote_nat: dict[int, str] = {}  # by sender_id
+        self._nat_task: asyncio.Task | None = None
         # Called with (sender_id, data) for every datagram that arrives.
         # PeerManager does not know what the bytes mean (see PacketRouter).
         self.on_data: Callable[[int, bytes], None] | None = None
+
+    def start_nat_detection(self) -> None:
+        """Detect our NAT type in the background, once per run."""
+        if self._stun_server and not self._nat_task:
+            self._nat_task = asyncio.create_task(self._detect_nat())
+
+    async def _detect_nat(self) -> None:
+        self._nat_type = await asyncio.to_thread(detect_nat_type)
+
+    async def _wait_for_nat_type(self) -> None:
+        self.start_nat_detection()
+        if self._nat_task:
+            # shield(): one cancelled attempt must not stop the detection.
+            await asyncio.shield(self._nat_task)
 
     async def connect_as_joiner(
         self,
@@ -78,6 +97,8 @@ class PeerManager:
             SignalingError: Firebase cannot be reached (E4).
         """
         remote_id = remote_member.sender_id
+        self._remote_nat.pop(remote_id, None)
+        await self._wait_for_nat_type()
         started = time.monotonic()
         # The two sides of ICE have different roles: the controlling side
         # makes the final choice of candidate pair. BR4: that is the joiner.
@@ -93,11 +114,14 @@ class PeerManager:
                 # behind. Remove it so that we cannot read it by mistake.
                 await signaling.delete_answer(room_id, local_id, remote_id)
                 await signaling.publish_offer(
-                    room_id, local_id, remote_id, self._local_description(conn))
+                    room_id, local_id, remote_id, replace(
+                        self._local_description(conn),
+                        nat_type=self._nat_type))
 
                 # Step 9: the other peer replies with its own addresses.
                 answer = await signaling.wait_for_answer(
                     room_id, local_id, remote_id)
+                self._remote_nat[remote_id] = answer.nat_type
                 await self._apply_remote_description(conn, answer)
 
                 # Step 10: connectivity checks (UDP hole punching).
@@ -110,8 +134,12 @@ class PeerManager:
                 reason=self._failure_reason(error))
             raise
         except (TimeoutError, OSError, ValueError) as error:
-            # Only this peer failed. aioice reports failed checks with
-            # ConnectionError, which is a kind of OSError.
+            try:
+                await signaling.publish_failure(
+                    room_id, local_id, remote_id, conn.local_username,
+                    self._failure_reason(error))
+            except SignalingError:
+                pass  # the report is optional
             return await self._finish_failure(
                 conn, room_id, local_id, remote_member, started, error)
         return await self._finish_success(
@@ -143,6 +171,8 @@ class PeerManager:
         Returns:
             A CONNECTED state, or a FAILED state with the reason.
         """
+        self._remote_nat[remote_id] = offer.nat_type
+        await self._wait_for_nat_type()
         started = time.monotonic()
         remote_member = Member(sender_id=remote_id, name=f"Peer {remote_id}")
         # BR4: the existing participant is the controlled side.
@@ -153,14 +183,22 @@ class PeerManager:
                 await conn.gather_candidates()
                 await self._apply_remote_description(conn, offer)
                 await signaling.publish_answer(
-                    room_id, local_id, remote_id, self._local_description(conn))
+                    room_id, local_id, remote_id, replace(
+                        self._local_description(conn),
+                        nat_type=self._nat_type))
                 await conn.connect()
         except asyncio.CancelledError as error:
-            # The joiner left, or we are leaving the room.
             await conn.close()
+            reason = self._failure_reason(error)
+            if reason == "Remote peer left the room":
+                try:
+                    reason = await signaling.get_failure(
+                        room_id, local_id, remote_id, offer.ufrag) or reason
+                except SignalingError:
+                    pass
             self._record_metric(
                 room_id, local_id, remote_id, started, "failed",
-                reason=self._failure_reason(error))
+                reason=reason)
             raise
         except Exception as error:
             # This runs in a background task, so nobody would see an
@@ -228,36 +266,13 @@ class PeerManager:
                 self.on_data(remote_id, data)
 
     def export_metrics(self, filepath: str = METRICS_CSV_PATH) -> None:
-        """Write one CSV row per connection attempt, if there were any.
+        """Append the attempts of this run to the CSV file.
 
         Args:
-            filepath: CSV file to create. An existing file is replaced.
+            filepath: CSV file; earlier rows are kept.
         """
-        if not self._metrics:
-            return
-        with open(filepath, mode="w", newline="", encoding="utf-8") as handle:
-            writer = csv.writer(handle)
-            writer.writerow([
-                "timestamp",
-                "room_id",
-                "local_sender_id",
-                "remote_sender_id",
-                "connection_time_ms",
-                "result",
-                "failure_reason",
-                "candidate_type",
-            ])
-            for m in self._metrics:
-                writer.writerow([
-                    m.timestamp,
-                    m.room_id,
-                    m.local_sender_id,
-                    m.remote_sender_id,
-                    f"{m.connection_time_ms:.2f}",
-                    m.result,
-                    m.failure_reason,
-                    m.candidate_type,
-                ])
+        append_metrics(filepath, self._metrics)
+        self._metrics.clear()  # never write the same attempt twice
 
     async def _finish_success(
         self, conn: aioice.Connection, room_id: str, local_id: int,
@@ -350,6 +365,8 @@ class PeerManager:
             result=result,
             failure_reason=reason,
             candidate_type=candidate_type,
+            local_nat_type=self._nat_type,
+            remote_nat_type=self._remote_nat.get(remote_id, "unknown"),
         ))
 
     @staticmethod
