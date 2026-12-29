@@ -6,6 +6,8 @@ aiohttp>=3.9        # async HTTP client for the Firebase REST API
 python-dotenv>=1.0  # loads settings from the .env file
 pytest>=8.0         # unit tests
 aioice>=0.15        # async ICE, STUN candidate gathering, and UDP hole punching
+mss>=9.0            # fast cross-platform monitor capture
+Pillow>=10.0        # image scaling and JPEG encoding/decoding
 # camera capture and JPEG; "headless" because the normal package brings its own
 # copy of Qt, which can conflict with PyQt6
 opencv-python-headless>=4.9
