@@ -96,28 +96,5 @@ class ConnectionMetric:
     result: str
     failure_reason: str
     candidate_type: str
-
-
-@dataclass(frozen=True)
-class MonitorInfo:
-    """One physical monitor offered by the screen picker (never monitors[0])."""
-    index: int
-    width: int
-    height: int
-    left: int = 0
-    top: int = 0
-
-    @property
-    def label(self) -> str:
-        """Human-readable name shown in the monitor selection dialog."""
-        return f"Monitor {self.index} ({self.width} x {self.height})"
-
-
-@dataclass(frozen=True)
-class ScreenFrame:
-    """A decoded remote screen image in packed 24-bit RGB byte order."""
-    width: int
-    height: int
-    rgb_bytes: bytes
     local_nat_type: str = "unknown"
     remote_nat_type: str = "unknown"

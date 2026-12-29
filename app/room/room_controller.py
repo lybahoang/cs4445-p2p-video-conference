@@ -22,13 +22,11 @@ from app.models import (ChatMessage, Member, PeerState, PeerStatus, Room,
                         SignalDescription)
 from app.network.peer_manager import PeerManager
 from app.protocol.packet_router import PacketRouter
-from app.services.media_state_service import MediaStateService
 from app.services.audio_service import AudioService
 from app.services.camera_service import CameraService
 from app.services.media_state_service import MediaStateService
 from app.services.chat_service import ChatCallback, ChatService
 from app.services.presence_service import PresenceService
-from app.services.screen_service import ScreenService
 from app.signaling.signaling_client import (MembersCallback, SignalingClient,
                                             SignalingError)
 
@@ -81,8 +79,6 @@ class RoomController:
             self._router,
             on_leave=self._handle_peer_leave,
             on_timeout=self._handle_peer_timeout)
-        self._media_state = MediaStateService(self._router)
-        self._screen = ScreenService(self._router, self._media_state)
         self._media_state = MediaStateService(
             self._router, lambda: self._presence.watched_ids)
         # The UI switches the camera on and off and receives the images.
@@ -108,11 +104,6 @@ class RoomController:
         self._close_tasks: set[asyncio.Task] = set()
         self._leftover_tasks: dict[int, asyncio.Task] = {}  # by sender_id
         self._leave_task: asyncio.Task | None = None
-
-    @property
-    def screen(self) -> ScreenService:
-        """Screen-sharing service owned by this room controller."""
-        return self._screen
 
     @property
     def members(self) -> list[Member]:
@@ -397,8 +388,6 @@ class RoomController:
         if state.status == PeerStatus.CONNECTED:
             # Watch at once: the other attempts may take many more seconds.
             self._presence.watch(peer.sender_id)
-            self._media_state.add_peer(peer.sender_id)
-            self._screen.add_peer(peer.sender_id)
             self._chat.add_peer(peer)
         return state
 
@@ -416,8 +405,6 @@ class RoomController:
             True unless some of our data may still be on Firebase.
         """
         # Step 4: stop reacting to events from the room, including connections
-        # that are still being set up, and stop screen sharing and periodic
-        # MEDIA_STATE updates before LEAVE packets go out.
         # that are still being set up. Screen sharing must also be stopped
         # here once it exists.
         # that are still being set up. Microphone and screen sharing must also
@@ -432,9 +419,6 @@ class RoomController:
         await asyncio.gather(
             *tasks, *self._close_tasks, return_exceptions=True)
 
-        await self._screen.reset()
-        await self._media_state.reset()
-
         # Step 5: say goodbye while the connections are still open.
         await self._presence.announce_leave()
 
@@ -445,13 +429,6 @@ class RoomController:
         self.camera.forget_all()
         self.audio.forget_all()
         self._media_state.stop()
-
-        # Sweep any stray packets that arrived during announce_leave() so the
-        # next meeting starts with completely clean media and fragment state.
-        await self._screen.reset()
-        await self._media_state.reset()
-        self._router.forget_all_peers()
-        self._router.local_id = 0
 
         # Steps 8-10: remove our data from Firebase.
         server_updated = True
@@ -614,10 +591,6 @@ class RoomController:
             self._disconnect_peer(sender_id)
         self._notify_ui(peers_changed=bool(left_ids))
 
-    async def close(self) -> None:
-        """Shut down background worker threads when the application exits."""
-        await self._screen.close()
-
     def _disconnect_peer(self, sender_id: int) -> None:
         """Forget a peer that left and close its connection in the background.
 
@@ -625,9 +598,6 @@ class RoomController:
             sender_id: The peer that left.
         """
         self._presence.unwatch(sender_id)
-        self._router.forget_peer(sender_id)
-        self._media_state.remove_peer(sender_id)
-        self._screen.remove_peer(sender_id)
         self._forget_media(sender_id)
         self._chat.remove_peer(sender_id)
         self._peer_states.pop(sender_id, None)
@@ -662,13 +632,8 @@ class RoomController:
         """
         if not self.room or not self.local_member:
             return
-        # An offer always comes from a new owner of this sender_id. Clear the
-        # previous owner's fragment history and media state BEFORE accepting
-        # the offer, not after ICE connects, because packets from the new peer
-        # may already arrive before watch() runs.
-        self._router.forget_peer(from_id)
-        self._media_state.remove_peer(from_id)
-        self._screen.remove_peer(from_id)
+        # An offer always comes from a new owner of this sender_id. If the
+        # previous owner was marked as departed, that is over now.
         self._departed.discard(from_id)
         self._cancel_leftover_task(from_id)
         self._forget_media(from_id)
@@ -712,9 +677,6 @@ class RoomController:
         member = self._members.get(from_id, state.member)
         if state.status == PeerStatus.CONNECTED:
             self._presence.watch(from_id)
-            self._media_state.add_peer(from_id)
-            self._screen.add_peer(from_id)
-        # PeerManager only knows the sender_id; add the real display name.
             self._chat.add_peer(member)
         self._peer_states[from_id] = PeerState(
             member=member,
