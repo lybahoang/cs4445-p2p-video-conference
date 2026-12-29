@@ -592,3 +592,20 @@ class SignalingClient:
             candidates=list(data.get("candidates") or []),
             nat_type=data.get("nat_type", "unknown"),
         )
+
+    async def publish_failure(self, room_id: str, from_id: int, to_id: int,
+                              ufrag: str, reason: str) -> None:
+        """Tell a peer why our connection attempt to it failed."""
+        await self._request(
+            "PUT", f"rooms/{room_id}/failures/m{to_id}/m{from_id}",
+            {"ufrag": ufrag, "reason": reason})
+
+    async def get_failure(self, room_id: str, my_id: int, peer_id: int,
+                          ufrag: str) -> str:
+        """Return the reason reported by a peer, or "" if there is none."""
+        data = await self._request(
+            "GET", f"rooms/{room_id}/failures/m{my_id}/m{peer_id}")
+        # ufrag check: ignore a report left by an earlier owner of this ID.
+        if data and data.get("ufrag") == ufrag:
+            return data.get("reason", "")
+        return ""

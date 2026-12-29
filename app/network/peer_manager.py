@@ -134,8 +134,12 @@ class PeerManager:
                 reason=self._failure_reason(error))
             raise
         except (TimeoutError, OSError, ValueError) as error:
-            # Only this peer failed. aioice reports failed checks with
-            # ConnectionError, which is a kind of OSError.
+            try:
+                await signaling.publish_failure(
+                    room_id, local_id, remote_id, conn.local_username,
+                    self._failure_reason(error))
+            except SignalingError:
+                pass  # the report is optional
             return await self._finish_failure(
                 conn, room_id, local_id, remote_member, started, error)
         return await self._finish_success(
@@ -184,11 +188,17 @@ class PeerManager:
                         nat_type=self._nat_type))
                 await conn.connect()
         except asyncio.CancelledError as error:
-            # The joiner left, or we are leaving the room.
             await conn.close()
+            reason = self._failure_reason(error)
+            if reason == "Remote peer left the room":
+                try:
+                    reason = await signaling.get_failure(
+                        room_id, local_id, remote_id, offer.ufrag) or reason
+                except SignalingError:
+                    pass
             self._record_metric(
                 room_id, local_id, remote_id, started, "failed",
-                reason=self._failure_reason(error))
+                reason=reason)
             raise
         except Exception as error:
             # This runs in a background task, so nobody would see an
