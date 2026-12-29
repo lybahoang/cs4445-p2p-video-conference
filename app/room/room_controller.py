@@ -5,6 +5,9 @@ RoomController is the coordinator between the other layers:
     UI  ->  RoomController  ->  SignalingClient  (who is in the room?)
                             ->  PeerManager      (UDP connection to each peer)
                             ->  PresenceService  (is each peer still there?)
+                            ->  CameraService    (stopped when we leave)
+                            ->  AudioService     (microphone and speaker)
+                            ->  ChatService      (messages to each peer)
 
 It never calls the UI directly. Instead, the UI passes in functions
 ("callbacks") that the controller calls when something changes.
@@ -15,11 +18,15 @@ from typing import Callable
 
 from app.config import (LEAVE_TIMEOUT, LEFTOVER_DELAY, LEFTOVER_RETRY_INTERVAL,
                         MAX_NAME_LENGTH, MAX_TITLE_LENGTH, ROOM_ID_PATTERN)
-from app.models import (Member, PeerState, PeerStatus, Room,
+from app.models import (ChatMessage, Member, PeerState, PeerStatus, Room,
                         SignalDescription)
 from app.network.peer_manager import PeerManager
 from app.protocol.packet_router import PacketRouter
 from app.services.media_state_service import MediaStateService
+from app.services.audio_service import AudioService
+from app.services.camera_service import CameraService
+from app.services.media_state_service import MediaStateService
+from app.services.chat_service import ChatCallback, ChatService
 from app.services.presence_service import PresenceService
 from app.services.screen_service import ScreenService
 from app.signaling.signaling_client import (MembersCallback, SignalingClient,
@@ -45,7 +52,7 @@ class AllConnectionsFailedError(Exception):
 
 
 class RoomController:
-    """Coordinates room actions for UC1 (Create), UC2 (Join) and UC3 (Leave)."""
+    """Coordinates UC1 (Create), UC2 (Join), UC3 (Leave) and UC4 (Chat)."""
 
     def __init__(
         self, signaling: SignalingClient, peer_manager: PeerManager
@@ -76,6 +83,24 @@ class RoomController:
             on_timeout=self._handle_peer_timeout)
         self._media_state = MediaStateService(self._router)
         self._screen = ScreenService(self._router, self._media_state)
+        self._media_state = MediaStateService(
+            self._router, lambda: self._presence.watched_ids)
+        # The UI switches the camera on and off and receives the images.
+        self.camera = CameraService(
+            self._router, self._media_state,
+            lambda: self._presence.watched_ids)
+        self.audio = AudioService(
+            self._router, self._media_state,
+            lambda: self._presence.watched_ids)
+        # UC4: set by the UI. The first is called for each message from
+        # another participant, the second when the delivery of one of our own
+        # messages makes progress.
+        self.on_chat_message: ChatCallback | None = None
+        self.on_chat_update: ChatCallback | None = None
+        self._chat = ChatService(
+            self._router,
+            on_message=self._handle_chat_message,
+            on_delivery_change=self._handle_chat_update)
         # Background work. We keep references so that we can cancel it, and
         # because asyncio may drop a task that nobody refers to.
         self._join_task: asyncio.Task | None = None
@@ -142,6 +167,9 @@ class RoomController:
         self.room, self.local_member = room, creator
         self._members = {creator.sender_id: creator}
         self._router.local_id = creator.sender_id
+        self._media_state.start()
+        self.camera.enter_room()
+        await self.audio.enter_room()
         return room
 
     async def join_room(
@@ -216,6 +244,9 @@ class RoomController:
             # sender_id was already taken over by somebody else.
             if sender_id in self._members and sender_id not in self._departed:
                 self._peer_states.setdefault(sender_id, state)
+        self._media_state.start()
+        self.camera.enter_room()
+        await self.audio.enter_room()
         return self.room, list(self._peer_states.values())
 
     async def leave_room(self) -> bool:
@@ -231,6 +262,45 @@ class RoomController:
         """
         # shield(): if our caller is cancelled, the clean-up still finishes.
         return await asyncio.shield(self._start_leaving(update_server=True))
+
+    def send_chat(self, text: str) -> ChatMessage:
+        """Run use case UC4: Send a chat message to the room (steps 2-4).
+
+        It returns before the message has been delivered; on_chat_update
+        reports the progress.
+
+        Args:
+            text: The message typed by the user.
+
+        Returns:
+            The message, to be shown in our own chat.
+
+        Raises:
+            ValueError: The text is empty or too long (E1).
+            NoRecipientError: No participant is connected (E2).
+        """
+        if not self.room or not self.local_member:
+            raise RuntimeError("You are not in a room.")
+        others = [m for m in self.members if m != self.local_member]
+        return self._chat.send(self.local_member, text, others)
+
+    def _handle_chat_message(self, message: ChatMessage) -> None:
+        """Pass a message from another participant to the UI (UC4 step 6).
+
+        Args:
+            message: The received message.
+        """
+        if self.on_chat_message:
+            self.on_chat_message(message)
+
+    def _handle_chat_update(self, message: ChatMessage) -> None:
+        """Tell the UI about the delivery of our own message (UC4 step 7).
+
+        Args:
+            message: The message whose delivery has changed.
+        """
+        if self.on_chat_update:
+            self.on_chat_update(message)
 
     def _start_leaving(self, update_server: bool) -> asyncio.Task:
         """Leave in a background task, or return the one already running.
@@ -329,6 +399,7 @@ class RoomController:
             self._presence.watch(peer.sender_id)
             self._media_state.add_peer(peer.sender_id)
             self._screen.add_peer(peer.sender_id)
+            self._chat.add_peer(peer)
         return state
 
     async def _abandon_room(self, update_server: bool = True) -> bool:
@@ -347,6 +418,13 @@ class RoomController:
         # Step 4: stop reacting to events from the room, including connections
         # that are still being set up, and stop screen sharing and periodic
         # MEDIA_STATE updates before LEAVE packets go out.
+        # that are still being set up. Screen sharing must also be stopped
+        # here once it exists.
+        # that are still being set up. Microphone and screen sharing must also
+        # be stopped here once they exist.
+        self._chat.stop()
+        await self.camera.leave_room()
+        await self.audio.leave_room()
         await self._signaling.stop_listening()
         tasks = [*self._offer_tasks.values(), *self._leftover_tasks.values()]
         for task in tasks:
@@ -362,6 +440,11 @@ class RoomController:
 
         # Step 7: close the UDP sockets.
         await self._peer_manager.close_all()
+        # No more packets can arrive now. Other people will have the same
+        # sender_ids in the next room, so forget what we know about them.
+        self.camera.forget_all()
+        self.audio.forget_all()
+        self._media_state.stop()
 
         # Sweep any stray packets that arrived during announce_leave() so the
         # next meeting starts with completely clean media and fragment state.
@@ -545,6 +628,8 @@ class RoomController:
         self._router.forget_peer(sender_id)
         self._media_state.remove_peer(sender_id)
         self._screen.remove_peer(sender_id)
+        self._forget_media(sender_id)
+        self._chat.remove_peer(sender_id)
         self._peer_states.pop(sender_id, None)
         offer_task = self._offer_tasks.pop(sender_id, None)
         if offer_task:
@@ -552,6 +637,16 @@ class RoomController:
         task = asyncio.create_task(self._peer_manager.close_peer(sender_id))
         self._close_tasks.add(task)
         task.add_done_callback(self._close_tasks.discard)
+
+    def _forget_media(self, sender_id: int) -> None:
+        """Drop the media data of a peer, since sender_ids are reused (BR3).
+
+        Args:
+            sender_id: The peer that left.
+        """
+        self.camera.forget(sender_id)
+        self.audio.forget(sender_id)
+        self._media_state.forget(sender_id)
 
     def _handle_incoming_offer(
         self, from_id: int, offer: SignalDescription
@@ -576,6 +671,7 @@ class RoomController:
         self._screen.remove_peer(from_id)
         self._departed.discard(from_id)
         self._cancel_leftover_task(from_id)
+        self._forget_media(from_id)
         previous = self._offer_tasks.get(from_id)
         if previous:
             previous.cancel()  # a newer offer replaces the unfinished one
@@ -612,13 +708,16 @@ class RoomController:
             offer,
             self._signaling,
         )
+        # PeerManager only knows the sender_id; add the real display name.
+        member = self._members.get(from_id, state.member)
         if state.status == PeerStatus.CONNECTED:
             self._presence.watch(from_id)
             self._media_state.add_peer(from_id)
             self._screen.add_peer(from_id)
         # PeerManager only knows the sender_id; add the real display name.
+            self._chat.add_peer(member)
         self._peer_states[from_id] = PeerState(
-            member=self._members.get(from_id, state.member),
+            member=member,
             status=state.status,
             reason=state.reason,
             candidate_type=state.candidate_type,

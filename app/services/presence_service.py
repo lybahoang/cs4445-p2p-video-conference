@@ -45,7 +45,12 @@ class PresenceService:
         router.on_any_packet = self._handle_any_packet
         router.register(PacketType.PING, self._handle_ping)
         router.register(PacketType.LEAVE, self._handle_leave)
-        # PONG needs no handler: its arrival alone proves the peer is alive.
+        # PONG needs no handler here. Its arrival proves the peer is alive.
+
+    @property
+    def watched_ids(self) -> list[int]:
+        """The sender_ids of all peers that are connected at the moment."""
+        return list(self._watchers)
 
     def watch(self, peer_id: int) -> None:
         """Start watching a peer that has just been connected.

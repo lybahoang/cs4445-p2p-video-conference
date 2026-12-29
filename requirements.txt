@@ -1,3 +1,5 @@
+# use ready-made packages if possible; building OpenCV takes very long
+--prefer-binary
 PyQt6>=6.6          # desktop GUI
 qasync>=0.27        # runs asyncio inside the Qt event loop
 aiohttp>=3.9        # async HTTP client for the Firebase REST API
@@ -6,3 +8,8 @@ pytest>=8.0         # unit tests
 aioice>=0.15        # async ICE, STUN candidate gathering, and UDP hole punching
 mss>=9.0            # fast cross-platform monitor capture
 Pillow>=10.0        # image scaling and JPEG encoding/decoding
+# camera capture and JPEG; "headless" because the normal package brings its own
+# copy of Qt, which can conflict with PyQt6
+opencv-python-headless>=4.9
+sounddevice>=0.4.6  # records from the microphone, plays on the speaker
+numpy>=1.26         # adds the voices of several people together

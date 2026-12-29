@@ -44,6 +44,33 @@ SCREEN_PACING_STEP = 0.02
 SCREEN_MAX_DECODE_WIDTH = 7680
 SCREEN_MAX_DECODE_HEIGHT = 4320
 SCREEN_MAX_DECODE_PIXELS = SCREEN_MAX_DECODE_WIDTH * SCREEN_MAX_DECODE_HEIGHT
+# Camera. One image of this size is about 10-20 KB. It is sent once to every
+# other peer, so 4 receivers need 4 times the upload bandwidth.
+CAMERA_INDEX = 0              # 0 = the default camera of the computer
+CAMERA_WIDTH = 480            # larger images are scaled down to this size
+CAMERA_HEIGHT = 360
+CAMERA_FPS = 12               # images sent per second
+CAMERA_JPEG_QUALITY = 50      # 0 (small file) to 100 (best picture)
+CAMERA_STOP_TIMEOUT = 2       # seconds to wait for a camera that hangs
+CAMERA_GRAB_PAUSE = 0.005     # seconds between two reads of the camera
+CAMERA_MAX_FAILURES = 10      # failed reads in a row before we give up
+CAMERA_RETRY_PAUSE = 0.05     # seconds to wait after a failed read
+CAMERA_METRICS_CSV_PATH = "camera_metrics.csv"
+MEDIA_STATE_INTERVAL = 2      # seconds between two MEDIA_STATE packets
+
+# UC5: microphone. 20 ms of sound = 320 numbers = 640 bytes, so one piece fits
+# into one packet. That makes 50 packets per second for every other person.
+AUDIO_SAMPLE_RATE = 16000     # numbers per second, enough for clear speech
+AUDIO_PIECE_SAMPLES = 320     # 20 ms
+AUDIO_WAIT_PIECES = 3         # 60 ms in the queue before we start to play
+AUDIO_MAX_PIECES = 10         # more than this (200 ms) -> skip old sound
+MICROPHONE_TIMEOUT = 2        # seconds without data -> turn the microphone off
+AUDIO_CLOSE_TIMEOUT = 2       # seconds to wait for a sound driver that hangs
+AUDIO_METRICS_CSV_PATH = "audio_metrics.csv"
+# UC4: chat. The waiting times are 0.5, 1, 2, 2 and 2 seconds.
+CHAT_ACK_TIMEOUT = 0.5        # seconds to wait for the first ACK
+CHAT_MAX_ACK_TIMEOUT = 2      # the time doubles per attempt, up to this limit
+CHAT_MAX_ATTEMPTS = 5         # then the message counts as not delivered
 
 
 def load_database_url() -> str:

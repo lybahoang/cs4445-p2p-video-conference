@@ -12,8 +12,20 @@ from qasync import asyncSlot
 from app.models import Member, MonitorInfo, PeerState, PeerStatus, ScreenFrame
 from app.room.room_controller import AllConnectionsFailedError, RoomController
 from app.services.screen_service import AlreadySharingError, ScreenCaptureError
+from PyQt6.QtWidgets import (QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+                             QListWidget, QMainWindow, QMessageBox,
+                             QPlainTextEdit, QPushButton, QStackedWidget,
+                             QVBoxLayout, QWidget)
+from qasync import asyncSlot
+
+from app.models import ChatMessage, Member, PeerState, PeerStatus
+from app.room.room_controller import AllConnectionsFailedError, RoomController
+from app.services.audio_service import MicrophoneError
+from app.services.camera_service import CameraError
+from app.services.chat_service import NoRecipientError
 from app.signaling.signaling_client import (RoomFullError, RoomNotFoundError,
                                             SignalingError)
+from app.ui.video_grid import VideoGrid
 
 
 class _ScreenDisplay(QLabel):
@@ -79,6 +91,12 @@ class MainWindow(QMainWindow):
         self._controller.screen.on_frame = self._on_screen_frame
         self._controller.screen.on_error = self._on_screen_error
         self._controller.screen.on_conflict = self._on_screen_conflict
+        self._controller.camera.on_error = self._on_camera_error
+        self._controller.audio.on_error = self._on_audio_error
+        self._controller.audio.on_change = self._render_members
+        self._controller.on_chat_message = self._add_chat_message
+        self._controller.on_chat_update = self._on_chat_update
+        self._chat_messages: list[ChatMessage] = []  # oldest first
         self._leave_dialog: QMessageBox | None = None
         self._monitor_dialog: QDialog | None = None
         self._ui_tasks: set[asyncio.Task] = set()
@@ -88,6 +106,7 @@ class MainWindow(QMainWindow):
         self.closed = asyncio.Event()  # main.py waits for this
         self.setWindowTitle("P2P Video Conference")
         self.resize(1100, 760)
+        self.resize(760, 640)  # must fit on a small laptop
         self._pages = QStackedWidget()
         self.setCentralWidget(self._pages)
         for page in (
@@ -152,6 +171,8 @@ class MainWindow(QMainWindow):
 
     def _build_room(self) -> QWidget:
         """Page 3: title, Room ID, media status, screen view, members, buttons."""
+        """Page 3: title, Room ID, videos, participants and the buttons."""
+        """Page 3: room details, videos, participants, chat and buttons."""
         page = QWidget()
         layout = QVBoxLayout(page)
         self._room_title = QLabel()
@@ -167,8 +188,20 @@ class MainWindow(QMainWindow):
         self._members = QListWidget()
         self._share_btn = QPushButton("Share Screen")
         self._share_btn.clicked.connect(self._on_share_clicked)
+        self._videos = VideoGrid()
+        self._controller.camera.on_frame = self._videos.show_frame
+        self._members = QListWidget()
+        self._camera_btn = QPushButton("Turn camera on")
+        self._camera_btn.clicked.connect(self._on_camera_clicked)
+        self._mic_btn = QPushButton("Turn microphone on")
+        self._mic_btn.clicked.connect(self._on_mic_clicked)
         self._leave_btn = QPushButton("Leave Meeting")
         self._leave_btn.clicked.connect(self._on_leave_clicked)
+        middle = QWidget()  # participants on the left, chat on the right
+        columns = QHBoxLayout(middle)
+        columns.setContentsMargins(0, 0, 0, 0)
+        columns.addWidget(self._members, stretch=2)
+        columns.addWidget(self._build_chat(), stretch=3)
         for widget in (
             self._room_title,
             QLabel("Room ID"),
@@ -182,7 +215,42 @@ class MainWindow(QMainWindow):
         ):
             layout.addWidget(widget)
         layout.setStretchFactor(self._screen_view, 1)
+        ):
+            layout.addWidget(widget)
+        layout.addWidget(self._videos, stretch=3)
+        layout.addWidget(middle, stretch=1)
+        buttons = QHBoxLayout()
+        buttons.addWidget(self._camera_btn)
+        buttons.addWidget(self._mic_btn)
+        buttons.addWidget(self._leave_btn)
+        layout.addLayout(buttons)
         return page
+
+    def _build_chat(self) -> QWidget:
+        """Build the chat panel of page 3: messages, input and Send (UC4)."""
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        # Messages come from other people. A plain text widget shows HTML tags
+        # as normal characters instead of interpreting them.
+        self._chat_view = QPlainTextEdit()
+        self._chat_view.setReadOnly(True)
+        self._chat_view.setPlaceholderText("No messages yet")
+        self._chat_error = QLabel()
+        self._chat_error.setWordWrap(True)
+        self._chat_error.setStyleSheet("color: #c0392b;")
+        self._chat_input = QLineEdit()
+        self._chat_input.setPlaceholderText("Type a message")
+        self._chat_input.returnPressed.connect(self._on_send_chat)
+        self._chat_send = QPushButton("Send")
+        self._chat_send.clicked.connect(self._on_send_chat)
+        row = QHBoxLayout()
+        row.addWidget(self._chat_input)
+        row.addWidget(self._chat_send)
+        layout.addWidget(self._chat_view)
+        layout.addWidget(self._chat_error)
+        layout.addLayout(row)
+        return panel
 
     @asyncSlot()
     async def _on_create(self) -> None:
@@ -254,6 +322,148 @@ class MainWindow(QMainWindow):
         finally:
             self._set_join_form_enabled(True)
 
+    @asyncSlot()
+    async def _on_camera_clicked(self) -> None:
+        """Switch our camera on or off."""
+        camera = self._controller.camera
+        self._camera_btn.setEnabled(False)  # opening may take a few seconds
+        try:
+            if camera.is_on:
+                await camera.stop()
+            else:
+                self._camera_btn.setText("Starting camera...")
+                await camera.start()
+        except CameraError as error:
+            self._show_error("Camera error", str(error))
+        finally:
+            # Stay disabled if the user is leaving in the meantime.
+            self._camera_btn.setEnabled(self._leave_btn.isEnabled())
+            self._show_camera_state()
+
+    def _on_camera_error(self, message: str) -> None:
+        """React to a camera that failed while it was on, e.g. unplugged.
+
+        Args:
+            message: Text for the user.
+        """
+        self._show_camera_state()
+        self._show_error("Camera error", message)
+
+    def _show_camera_state(self) -> None:
+        """Update the status line and the button text."""
+        is_on = self._controller.camera.is_on
+        self._show_media_status()
+        self._camera_btn.setText(f"Turn camera {'off' if is_on else 'on'}")
+
+    def _show_mic_state(self) -> None:
+        """Update the status line and the text of the microphone button."""
+        is_on = self._controller.audio.is_on
+        self._show_media_status()
+        self._mic_btn.setText(f"Turn microphone {'off' if is_on else 'on'}")
+
+    def _show_media_status(self) -> None:
+        """Show in one line whether our camera and microphone are on."""
+        camera = "On" if self._controller.camera.is_on else "Off"
+        microphone = "On" if self._controller.audio.is_on else "Off"
+        self._media_status.setText(
+            f"Camera: {camera} | Microphone: {microphone}")
+
+    @asyncSlot()
+    async def _on_mic_clicked(self) -> None:
+        """Turn our microphone on or off (UC5)."""
+        audio = self._controller.audio
+        self._mic_btn.setEnabled(False)  # no second click while it opens
+        try:
+            if audio.is_on:
+                await audio.stop()
+            else:
+                await audio.start()
+        except MicrophoneError as error:
+            self._show_error("Microphone error", str(error))  # E1
+        finally:
+            # same as the camera button: stay disabled if we are leaving
+            self._mic_btn.setEnabled(self._leave_btn.isEnabled())
+            self._show_mic_state()
+
+    def _on_audio_error(self, message: str) -> None:
+        """React to a microphone or speaker that doesn't work.
+
+        Args:
+            message: Text for the user.
+        """
+        self._show_mic_state()
+        self._show_error("Sound error", message)
+    def _on_send_chat(self) -> None:
+        """Run UC4 when the user presses 'Send' or Enter.
+
+        send_chat() does not wait for the network, so this can be a normal
+        function instead of a coroutine.
+        """
+        self._chat_error.clear()
+        try:
+            message = self._controller.send_chat(self._chat_input.text())
+        except (ValueError, NoRecipientError) as error:
+            # E1, E2: keep the text so that the user can correct or resend it.
+            self._chat_error.setText(str(error))
+            return
+        self._chat_input.clear()
+        self._add_chat_message(message)
+
+    def _add_chat_message(self, message: ChatMessage) -> None:
+        """Add a message at the end of the chat (UC4 steps 3 and 6).
+
+        Args:
+            message: Our own message, or one from another participant.
+        """
+        self._chat_messages.append(message)
+        self._render_chat()
+
+    def _on_chat_update(self, _message: ChatMessage) -> None:
+        """Redraw the chat after a delivery status has changed (step 7)."""
+        self._render_chat()
+
+    def _render_chat(self) -> None:
+        """Show all messages, one line each.
+
+        The view follows new messages only if the user is already at the end.
+        Otherwise they are reading older messages, so it must not move.
+        """
+        bar = self._chat_view.verticalScrollBar()
+        position, at_end = bar.value(), bar.value() == bar.maximum()
+        self._chat_view.setPlainText(
+            "\n".join(self._chat_line(m) for m in self._chat_messages))
+        bar.setValue(bar.maximum() if at_end else position)
+
+    def _chat_line(self, message: ChatMessage) -> str:
+        """Describe one message, and its delivery if it is our own.
+
+        Args:
+            message: The message.
+
+        Returns:
+            For example "14:05 An (You): Hello [delivered]".
+        """
+        # Without line breaks, nobody can fake a line from somebody else.
+        text = " ".join(message.text.splitlines())
+        start = f"{message.time:%H:%M} {message.sender.name}"
+        if message.sender != self._controller.local_member:
+            return f"{start}: {text}"
+        if message.not_delivered_to:
+            names = ", ".join(m.name for m in message.not_delivered_to)
+            status = f"not delivered to {names}"
+        elif message.waiting_for:
+            status = "sending..."
+        else:
+            status = "delivered"
+        return f"{start} (You): {text} [{status}]"
+
+    def _reset_chat(self) -> None:
+        """Forget all messages; they exist only while we are in the room."""
+        self._chat_messages = []
+        self._chat_view.clear()
+        self._chat_error.clear()
+        self._chat_input.clear()
+
     def _on_leave_clicked(self) -> None:
         """Ask for confirmation (UC3 steps 1-2).
 
@@ -289,7 +499,11 @@ class MainWindow(QMainWindow):
     async def _leave_meeting(self) -> None:
         """Leave after 'Yes' (UC3 steps 3-11)."""
         self._leave_btn.setEnabled(False)
+        self._camera_btn.setEnabled(False)
+        self._mic_btn.setEnabled(False)
         self._leave_btn.setText("Leaving...")
+        self._chat_input.setEnabled(False)
+        self._chat_send.setEnabled(False)
         server_updated = await self._controller.leave_room()
         self._go_home()
         if not server_updated:
@@ -531,6 +745,8 @@ class MainWindow(QMainWindow):
         """Reset the room page and both forms, then show the home page."""
         self._close_monitor_dialog()
         self._leave_btn.setEnabled(True)
+        self._camera_btn.setEnabled(True)
+        self._mic_btn.setEnabled(True)
         self._leave_btn.setText("Leave Meeting")
         self._share_btn.setEnabled(True)
         self._share_btn.setText("Share Screen")
@@ -540,9 +756,12 @@ class MainWindow(QMainWindow):
         self._screen_view.clear_frame()
         self._screen_view.hide()
         self._members.setMaximumHeight(QWIDGETSIZE_MAX)
+        self._chat_input.setEnabled(True)
+        self._chat_send.setEnabled(True)
         self._members_cache = []
         self._peer_states = {}
         self._members.clear()
+        self._videos.set_members([], None)
         self._on_create_cancel()
         self._on_join_cancel()
 
@@ -563,7 +782,8 @@ class MainWindow(QMainWindow):
         """
         self._room_title.setText(title)
         self._room_id.setText(room_id)
-        self._media_status.setText("Camera: Off | Microphone: Off")
+        self._show_camera_state()
+        self._show_mic_state()
         self._members_cache = list(members)
         self._peer_states = {s.member.sender_id: s for s in states}
         self._render_members()
@@ -581,6 +801,9 @@ class MainWindow(QMainWindow):
         self._join_room_id.clear()
         self._join_name.clear()
         self._join_error.clear()
+        # A peer that was already connected may have written to us while we
+        # were still joining, so a failed join must clear the chat as well.
+        self._reset_chat()
         self._pages.setCurrentIndex(0)
 
     def _set_create_form_enabled(self, enabled: bool) -> None:
@@ -647,6 +870,7 @@ class MainWindow(QMainWindow):
             if self._controller.local_member
             else None
         )
+        self._videos.set_members(self._members_cache, local_id)
         for m in self._members_cache:
             if m.sender_id == local_id:
                 label = f"{m.sender_id}. {m.name} (You)"
@@ -661,6 +885,8 @@ class MainWindow(QMainWindow):
                     label = f"{m.sender_id}. {m.name} — failed ({state.reason})"
                 else:
                     label = f"{m.sender_id}. {m.name} — {state.status.value}"
+            if m.sender_id in self._controller.audio.mic_on_ids:
+                label += ", mic on"
             self._members.addItem(label)
 
     def closeEvent(self, event) -> None:
