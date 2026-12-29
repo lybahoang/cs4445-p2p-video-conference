@@ -34,6 +34,9 @@ CAMERA_HEIGHT = 360
 CAMERA_FPS = 12               # images sent per second
 CAMERA_JPEG_QUALITY = 50      # 0 (small file) to 100 (best picture)
 CAMERA_STOP_TIMEOUT = 2       # seconds to wait for a camera that hangs
+CAMERA_GRAB_PAUSE = 0.005     # seconds between two reads of the camera
+CAMERA_MAX_FAILURES = 10      # failed reads in a row before we give up
+CAMERA_RETRY_PAUSE = 0.05     # seconds to wait after a failed read
 MEDIA_STATE_INTERVAL = 2      # seconds between two MEDIA_STATE packets
 
 

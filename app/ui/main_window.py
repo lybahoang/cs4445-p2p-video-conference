@@ -208,7 +208,8 @@ class MainWindow(QMainWindow):
         except CameraError as error:
             self._show_error("Camera error", str(error))
         finally:
-            self._camera_btn.setEnabled(True)
+            # Stay disabled if the user is leaving in the meantime.
+            self._camera_btn.setEnabled(self._leave_btn.isEnabled())
             self._show_camera_state()
 
     def _on_camera_error(self, message: str) -> None:
@@ -254,6 +255,7 @@ class MainWindow(QMainWindow):
         if answer != QMessageBox.StandardButton.Yes:
             return
         self._leave_btn.setEnabled(False)
+        self._camera_btn.setEnabled(False)
         self._leave_btn.setText("Leaving...")
         server_updated = await self._controller.leave_room()
         self._go_home()
@@ -276,6 +278,7 @@ class MainWindow(QMainWindow):
     def _go_home(self) -> None:
         """Reset the room page and both forms, then show the home page."""
         self._leave_btn.setEnabled(True)
+        self._camera_btn.setEnabled(True)
         self._leave_btn.setText("Leave Meeting")
         self._members_cache = []
         self._peer_states = {}

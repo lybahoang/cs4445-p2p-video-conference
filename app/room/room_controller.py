@@ -143,6 +143,7 @@ class RoomController:
         self._members = {creator.sender_id: creator}
         self._router.local_id = creator.sender_id
         self._media_state.start()
+        self.camera.enter_room()
         return room
 
     async def join_room(
@@ -218,6 +219,7 @@ class RoomController:
             if sender_id in self._members and sender_id not in self._departed:
                 self._peer_states.setdefault(sender_id, state)
         self._media_state.start()
+        self.camera.enter_room()
         return self.room, list(self._peer_states.values())
 
     async def leave_room(self) -> bool:
@@ -347,8 +349,7 @@ class RoomController:
         # Step 4: stop reacting to events from the room, including connections
         # that are still being set up. Microphone and screen sharing must also
         # be stopped here once they exist.
-        await self.camera.stop()
-        self._media_state.stop()
+        await self.camera.leave_room()
         await self._signaling.stop_listening()
         tasks = [*self._offer_tasks.values(), *self._leftover_tasks.values()]
         for task in tasks:
@@ -361,6 +362,10 @@ class RoomController:
 
         # Step 7: close the UDP sockets.
         await self._peer_manager.close_all()
+        # No more packets can arrive now. Other people will have the same
+        # sender_ids in the next room, so forget what we know about them.
+        self.camera.forget_all()
+        self._media_state.stop()
 
         # Steps 8-10: remove our data from Firebase.
         server_updated = True

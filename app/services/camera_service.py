@@ -20,8 +20,9 @@ from typing import Callable
 import cv2
 import numpy as np
 
-from app.config import (CAMERA_FPS, CAMERA_HEIGHT, CAMERA_INDEX,
-                        CAMERA_JPEG_QUALITY, CAMERA_STOP_TIMEOUT, CAMERA_WIDTH)
+from app.config import (CAMERA_FPS, CAMERA_GRAB_PAUSE, CAMERA_HEIGHT,
+                        CAMERA_INDEX, CAMERA_JPEG_QUALITY, CAMERA_MAX_FAILURES,
+                        CAMERA_RETRY_PAUSE, CAMERA_STOP_TIMEOUT, CAMERA_WIDTH)
 from app.protocol.fragmentation import Reassembler
 from app.protocol.packet import Packet, PacketType, is_newer
 from app.protocol.packet_router import PacketRouter
@@ -65,6 +66,7 @@ class CameraService:
         self._router = router
         self._media_state = media_state
         self._get_peer_ids = get_peer_ids
+        self._in_room = False  # the camera can only be on inside a room
         self._task: asyncio.Task | None = None
         self._stop = threading.Event()  # replaced by a new one in start()
         self._reassemblers: dict[int, Reassembler] = {}  # by sender_id
@@ -82,15 +84,28 @@ class CameraService:
         """True from the start of start() until the camera is switched off."""
         return self._task is not None
 
+    def enter_room(self) -> None:
+        """Allow the camera to be switched on. It stays off for now."""
+        self._in_room = True
+
+    async def leave_room(self) -> None:
+        """Switch the camera off and keep it off until the next room.
+
+        Leaving takes some time. Without this lock, a click on the camera
+        button in that time would switch the camera on again unnoticed.
+        """
+        self._in_room = False
+        await self.stop()
+
     async def start(self) -> None:
         """Switch our camera on and begin to send.
 
-        Does nothing if it is already on.
+        Does nothing if it is already on, or if we are not in a room.
 
         Raises:
             CameraError: There is no camera, or another program is using it.
         """
-        if self._task:
+        if self._task or not self._in_room:
             return
         self._stop = threading.Event()
         opened = asyncio.get_running_loop().create_future()
@@ -122,6 +137,15 @@ class CameraService:
         if self.on_frame:
             self.on_frame(peer_id, None)
 
+    def forget_all(self) -> None:
+        """Forget every peer; the next room gives their sender_ids to others.
+
+        Must run after the connections are closed. A packet that arrives
+        later would otherwise be remembered again.
+        """
+        self._reassemblers.clear()
+        self._off_since.clear()
+
     async def _run(self, stop: threading.Event, opened: asyncio.Future) -> None:
         """Own the camera from opening to releasing (background task).
 
@@ -130,44 +154,63 @@ class CameraService:
                 slow to finish is not revived by the next start().
             opened: Receives the result that start() is waiting for.
         """
-        camera = await asyncio.to_thread(self._open_camera)
         try:
-            if camera is None:
-                if self._stop is stop:
-                    self._task = None
-                opened.set_exception(CameraError(
-                    "Could not open the camera. Check that it is connected "
-                    "and that no other program is using it."))
-                return
-            opened.set_result(None)
-            if stop.is_set():
-                return
-            await self._media_state.set_local(Media.CAMERA, True)
-            await self._send_frames(camera, stop)
-        finally:
-            if camera is not None:
+            camera = await asyncio.to_thread(self._open_camera)
+            try:
+                opened.set_result(None)
+                if not stop.is_set():
+                    await self._media_state.set_local(Media.CAMERA, True)
+                    await self._send_frames(camera, stop)
+            finally:
                 await asyncio.to_thread(camera.release)
+        except Exception as error:
+            # Nobody waits for this task, so an exception would stay unseen
+            # and the window would still say that the camera is on.
+            if not isinstance(error, CameraError):
+                error = CameraError(f"Unexpected camera problem: {error!r}")
+            await self._handle_failure(error, stop, opened)
+
+    async def _handle_failure(
+        self, error: CameraError, stop: threading.Event, opened: asyncio.Future
+    ) -> None:
+        """Switch the camera off after a problem and report it once.
+
+        Args:
+            error: What went wrong.
+            stop: The event of the run that failed.
+            opened: The future of the run that failed.
+        """
+        if stop.is_set():
+            # The user has already switched the camera off or left the room,
+            # so the problem does not matter any more.
+            if not opened.done():
+                opened.set_result(None)
+            return
+        self._task = None
+        if not opened.done():
+            opened.set_exception(error)  # start() raises it
+            return
+        await self._announce_off()
+        if self.on_error:
+            self.on_error(str(error))
 
     async def _send_frames(
         self, camera: cv2.VideoCapture, stop: threading.Event
     ) -> None:
-        """Capture and send images until the camera is stopped or fails.
+        """Capture and send images until the camera is stopped.
 
         Args:
             camera: The open camera.
             stop: Ends the loop.
+
+        Raises:
+            CameraError: The camera does not deliver images any more.
         """
         next_time = time.monotonic()
         while not stop.is_set():
             result = await asyncio.to_thread(
                 self._capture, camera, next_time, stop)
-            if stop.is_set():
-                return
-            if result is None:
-                self._task = None
-                await self._announce_off()
-                if self.on_error:
-                    self.on_error("The camera has stopped working.")
+            if result is None or stop.is_set():
                 return
             frame, jpeg = result
             # If we are late, continue from now instead of catching up.
@@ -233,19 +276,28 @@ class CameraService:
             self.on_frame(peer_id, None)
 
     @staticmethod
-    def _open_camera() -> cv2.VideoCapture | None:
+    def _open_camera() -> cv2.VideoCapture:
         """Open the camera (runs in a worker thread; may take seconds).
 
         Returns:
-            The open camera, or None if that is not possible.
+            The open camera.
+
+        Raises:
+            CameraError: The camera cannot be opened.
         """
         # On Windows, DirectShow opens much faster than OpenCV's default.
         backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
         camera = cv2.VideoCapture(CAMERA_INDEX, backend)
-        if not camera.isOpened():
-            camera.release()
-            return None
-        return camera
+        if camera.isOpened():
+            return camera
+        camera.release()
+        message = ("Could not open the camera. Check that it is connected "
+                   "and that no other program is using it.")
+        if sys.platform == "darwin":
+            # The first attempt fails while macOS is still asking the user.
+            message += (" Also allow the camera in System Settings > Privacy "
+                        "& Security > Camera, then try again.")
+        raise CameraError(message)
 
     @staticmethod
     def _capture(
@@ -264,16 +316,43 @@ class CameraService:
 
         Returns:
             The image for our preview and the same image as JPEG, or None if
-            the camera does not deliver images any more.
+            `stop` was set.
+
+        Raises:
+            CameraError: CAMERA_MAX_FAILURES attempts in a row have failed.
         """
-        while True:
-            if not camera.grab():
-                return None
-            if time.monotonic() >= not_before or stop.is_set():
-                break
-        ok, image = camera.retrieve()
-        if not ok:
-            return None
+        failures = 0
+        while not stop.is_set():
+            ok = camera.grab()
+            if ok and time.monotonic() < not_before:
+                failures = 0
+                # Some drivers do not wait for a new image in grab(). Without
+                # this pause the loop would use a whole CPU core.
+                stop.wait(CAMERA_GRAB_PAUSE)
+                continue
+            if ok:
+                ok, image = camera.retrieve()
+            if ok:
+                return CameraService._compress(image)
+            failures += 1
+            if failures >= CAMERA_MAX_FAILURES:
+                raise CameraError("The camera has stopped working.")
+            stop.wait(CAMERA_RETRY_PAUSE)
+        return None
+
+    @staticmethod
+    def _compress(image: np.ndarray) -> tuple[VideoFrame, bytes]:
+        """Scale an image down and compress it.
+
+        Args:
+            image: Image from the camera, shape (height, width, 3).
+
+        Returns:
+            The smaller image for our preview, and the same image as JPEG.
+
+        Raises:
+            CameraError: The image cannot be compressed.
+        """
         height, width = image.shape[:2]
         # Fit into the configured size, keep the proportions, never enlarge.
         scale = min(CAMERA_WIDTH / width, CAMERA_HEIGHT / height, 1)
@@ -284,7 +363,7 @@ class CameraService:
         ok, jpeg = cv2.imencode(
             ".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, CAMERA_JPEG_QUALITY])
         if not ok:
-            return None
+            raise CameraError("Could not compress the camera image.")
         return CameraService._to_frame(image), jpeg.tobytes()
 
     @staticmethod
