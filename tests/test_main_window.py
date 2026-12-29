@@ -1,18 +1,15 @@
 """Tests for MainWindow dialogs running on a real qasync event loop."""
 import asyncio
 import os
-import subprocess
 import sys
-from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import qasync
-from PyQt6.QtWidgets import (QApplication, QDialogButtonBox, QListWidget,
-                             QWIDGETSIZE_MAX)
+from PyQt6.QtWidgets import QApplication, QDialogButtonBox, QListWidget
 
-from app.models import Member, MonitorInfo, Room, ScreenFrame
+from app.models import Member, MonitorInfo, Room
 from app.room.room_controller import RoomController
 from app.ui.main_window import MainWindow
 
@@ -136,81 +133,3 @@ def test_monitor_dialog_unexpected_error_shows_dialog_and_restores_button(
             await controller.close()
 
     run_with_qasync(scenario)
-
-
-def test_remote_screen_uses_default_window_space_and_restores_member_height():
-    """Remote screen is at least 700px wide and member height restores on stop."""
-    async def scenario():
-        win, controller = make_window()
-        win._enter_room(ROOM.title, ROOM.room_id, [ME, Member(2, "Binh")], [])
-        try:
-            win.show()
-            QApplication.processEvents()
-            assert (win.width(), win.height()) == (1100, 760)
-
-            win._on_sharer_change(2)
-            frame = ScreenFrame(1920, 1080, bytes(1920 * 1080 * 3))
-            win._on_screen_frame(2, frame)
-            QApplication.processEvents()
-
-            assert win._members.maximumHeight() == 110
-            pixmap = win._screen_view.pixmap()
-            assert not pixmap.isNull()
-            assert pixmap.width() >= 700
-            assert pixmap.deviceIndependentSize().width() >= 700
-            assert pixmap.devicePixelRatio() == win._screen_view.devicePixelRatioF()
-
-            win._on_sharer_change(None)
-            QApplication.processEvents()
-            assert win._members.maximumHeight() == QWIDGETSIZE_MAX
-
-            win._on_sharer_change(2)
-            assert win._members.maximumHeight() == 110
-            win._go_home()
-            assert win._members.maximumHeight() == QWIDGETSIZE_MAX
-        finally:
-            win.close()
-            await controller.close()
-
-    run_with_qasync(scenario)
-
-
-def test_screen_display_pixmap_matches_hidpi_device_pixel_ratio():
-    """Scaled pixmap matches the widget's DPR under 150% display scaling."""
-    script = (
-        "from unittest.mock import AsyncMock\n"
-        "from PyQt6.QtWidgets import QApplication\n"
-        "from app.models import Member, Room, ScreenFrame\n"
-        "from app.room.room_controller import RoomController\n"
-        "from app.ui.main_window import MainWindow\n"
-        "app = QApplication([])\n"
-        "controller = RoomController(AsyncMock(), AsyncMock())\n"
-        "room = Room('0' * 32, 'Team')\n"
-        "me = Member(1, 'An')\n"
-        "controller.room = room\n"
-        "controller.local_member = me\n"
-        "win = MainWindow(controller)\n"
-        "win._enter_room(room.title, room.room_id, [me, Member(2, 'Binh')], [])\n"
-        "win.show()\n"
-        "app.processEvents()\n"
-        "win._on_sharer_change(2)\n"
-        "win._on_screen_frame(2, ScreenFrame(1920, 1080, bytes(1920 * 1080 * 3)))\n"
-        "app.processEvents()\n"
-        "assert win._screen_view.devicePixelRatioF() == 1.5\n"
-        "pixmap = win._screen_view.pixmap()\n"
-        "assert not pixmap.isNull()\n"
-        "assert pixmap.devicePixelRatio() == win._screen_view.devicePixelRatioF()\n"
-        "assert pixmap.deviceIndependentSize().width() >= 700\n"
-        "assert pixmap.width() >= round(700 * 1.5)\n"
-        "win.close()\n"
-    )
-    repo_root = Path(__file__).resolve().parent.parent
-    env = {**os.environ, "QT_QPA_PLATFORM": "offscreen", "QT_SCALE_FACTOR": "1.5"}
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        cwd=str(repo_root),
-        env=env,
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr

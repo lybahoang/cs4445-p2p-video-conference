@@ -6,7 +6,7 @@ from PyQt6.QtGui import QImage, QPixmap
 from PyQt6.QtWidgets import (QDialog, QDialogButtonBox, QFormLayout, QLabel,
                              QLineEdit, QListWidget, QMainWindow, QMessageBox,
                              QPushButton, QSizePolicy, QStackedWidget,
-                             QVBoxLayout, QWIDGETSIZE_MAX, QWidget)
+                             QVBoxLayout, QWidget)
 from qasync import asyncSlot
 
 from app.models import Member, MonitorInfo, PeerState, PeerStatus, ScreenFrame
@@ -55,15 +55,11 @@ class _ScreenDisplay(QLabel):
         size = self.size()
         if size.width() <= 0 or size.height() <= 0:
             return
-        # Scale in physical pixels and set DPR so HiDPI displays (125%/150%
-        # on Windows) render sharp pixels instead of upscaling a logical image.
-        dpr = self.devicePixelRatioF()
         scaled = self._pixmap.scaled(
-            size * dpr,
+            size,
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         )
-        scaled.setDevicePixelRatio(dpr)
         self.setPixmap(scaled)
 
 
@@ -87,7 +83,7 @@ class MainWindow(QMainWindow):
         self._peer_states: dict[int, PeerState] = {}
         self.closed = asyncio.Event()  # main.py waits for this
         self.setWindowTitle("P2P Video Conference")
-        self.resize(1100, 760)
+        self.resize(520, 480)
         self._pages = QStackedWidget()
         self.setCentralWidget(self._pages)
         for page in (
@@ -181,7 +177,6 @@ class MainWindow(QMainWindow):
             self._leave_btn,
         ):
             layout.addWidget(widget)
-        layout.setStretchFactor(self._screen_view, 1)
         return page
 
     @asyncSlot()
@@ -466,21 +461,18 @@ class MainWindow(QMainWindow):
             self._screen_status.hide()
             self._screen_view.clear_frame()
             self._screen_view.hide()
-            self._members.setMaximumHeight(QWIDGETSIZE_MAX)
             self._share_btn.setText("Share Screen")
         elif sharer_id == local_id:
             self._screen_status.setText("You are sharing your screen")
             self._screen_status.show()
             self._screen_view.clear_frame()
             self._screen_view.hide()
-            self._members.setMaximumHeight(QWIDGETSIZE_MAX)
             self._share_btn.setText("Stop Sharing")
         else:
             self._screen_status.setText(
                 f"{self._member_name(sharer_id)} is sharing their screen")
             self._screen_status.show()
             self._screen_view.show()
-            self._members.setMaximumHeight(110)
             self._share_btn.setText("Share Screen")
 
     def _on_screen_frame(self, sender_id: int, frame: ScreenFrame) -> None:
@@ -539,7 +531,6 @@ class MainWindow(QMainWindow):
         self._screen_status.hide()
         self._screen_view.clear_frame()
         self._screen_view.hide()
-        self._members.setMaximumHeight(QWIDGETSIZE_MAX)
         self._members_cache = []
         self._peer_states = {}
         self._members.clear()
