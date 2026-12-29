@@ -1,2 +1,3 @@
-timestamp,room_id,local_sender_id,remote_sender_id,connection_time_ms,result,failure_reason,candidate_type
-2026-12-29T07:24:05.477746+00:00,c650945326314bba9a93ede03aae31da,2,1,734.95,success,,host
+timestamp,room_id,local_sender_id,remote_sender_id,connection_time_ms,result,failure_reason,candidate_type,local_nat_type,remote_nat_type
+2026-12-29T07:24:05.477746+00:00,c650945326314bba9a93ede03aae31da,2,1,734.95,success,,host,unknown,unknown
+2026-12-29T07:49:47.891911+00:00,a2b8d4fce36b404f9d1df6c3505274a9,1,2,366.79,success,,host,symmetric,symmetric

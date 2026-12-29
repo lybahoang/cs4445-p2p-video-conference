@@ -577,6 +577,7 @@ class SignalingClient:
             "ufrag": desc.ufrag,
             "password": desc.password,
             "candidates": desc.candidates,
+            "nat_type": desc.nat_type,
         }
 
     @staticmethod
@@ -589,4 +590,5 @@ class SignalingClient:
             ufrag=data["ufrag"],
             password=data["password"],
             candidates=list(data.get("candidates") or []),
+            nat_type=data.get("nat_type", "unknown"),
         )
