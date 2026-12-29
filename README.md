@@ -1,4 +1,4 @@
-# P2P Video Conference (UC1: Create, UC2: Join, UC3: Leave, UC4: Chat)
+# P2P Video Conference (UC1: Create, UC2: Join, UC3: Leave, UC4: Chat, UC6: Camera)
 
 ## Setup (Python 3.11+)
     python -m venv .venv
@@ -23,10 +23,17 @@ In the Firebase console, create a Realtime Database and set these rules
     app/protocol    packet format and PacketRouter
     app/services    PresenceService: LEAVE, PING/PONG, 6-second timeout
                     ChatService: CHAT, ACK, resending lost messages
+                    CameraService: capture, JPEG, send, receive
+                    MediaStateService: tells peers which media are on
     app/models.py   shared data objects
     tests/          unit tests
-Add later: app/services (audio, camera, screen). Each service registers
+Add later: app/services (audio, screen). Each service registers
 its packet types with PacketRouter.
+
+## Camera (UC6)
+The first time on macOS, allow the camera in System Settings > Privacy &
+Security > Camera and try again. When the app closes, camera_metrics.csv gets
+the shown and dropped images and the images per second for each video we saw.
 
 ## Not done yet
 Reconnecting the Firebase listeners after a network failure. All participants

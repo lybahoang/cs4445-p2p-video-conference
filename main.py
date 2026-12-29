@@ -27,6 +27,7 @@ async def run() -> None:
     finally:
         # Last, so that attempts stopped by leave_room() are included.
         peer_manager.export_metrics()
+        controller.camera.export_metrics()
 
 
 if __name__ == "__main__":

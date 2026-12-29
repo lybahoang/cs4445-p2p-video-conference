@@ -7,9 +7,11 @@ The router reads only the header. It does not know what a payload means, so a
 new feature (chat, audio, ...) only has to register a handler for its types.
 """
 from collections import defaultdict
+from dataclasses import replace
 from typing import Callable
 
 from app.network.peer_manager import PeerManager
+from app.protocol.fragmentation import split
 from app.protocol.packet import Packet, PacketType, current_timestamp
 
 PacketHandler = Callable[[int, Packet], None]  # (sender_id, packet)
@@ -55,6 +57,27 @@ class PacketRouter:
         self._next_seq[kind] = (seq + 1) % 2**16  # seq has only 2 bytes
         return Packet(
             kind, self.local_id, seq, current_timestamp(), payload)
+
+    def new_fragments(self, kind: PacketType, data: bytes) -> list[Packet]:
+        """Create the packets for data that may not fit into one packet.
+
+        All packets get the same seq and timestamp (see fragmentation.py).
+
+        Args:
+            kind: The packet type, for example VIDEO.
+            data: The complete data, for example one JPEG image.
+
+        Returns:
+            One packet per fragment.
+
+        Raises:
+            ValueError: The data is empty or needs more than 255 fragments.
+        """
+        pieces = split(data)
+        first = self.new_packet(kind, pieces[0])
+        return [replace(first, payload=piece, frag_index=index,
+                        frag_count=len(pieces))
+                for index, piece in enumerate(pieces)]
 
     async def send(self, peer_id: int, packet: Packet) -> None:
         """Send one packet to one peer. Like UDP, delivery is not guaranteed.

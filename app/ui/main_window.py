@@ -10,9 +10,11 @@ from qasync import asyncSlot
 
 from app.models import ChatMessage, Member, PeerState, PeerStatus
 from app.room.room_controller import AllConnectionsFailedError, RoomController
+from app.services.camera_service import CameraError
 from app.services.chat_service import NoRecipientError
 from app.signaling.signaling_client import (RoomFullError, RoomNotFoundError,
                                             SignalingError)
+from app.ui.video_grid import VideoGrid
 
 
 class MainWindow(QMainWindow):
@@ -23,6 +25,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self._controller = controller
         self._controller.on_removed = self._on_removed
+        self._controller.camera.on_error = self._on_camera_error
         self._controller.on_chat_message = self._add_chat_message
         self._controller.on_chat_update = self._on_chat_update
         self._chat_messages: list[ChatMessage] = []  # oldest first
@@ -31,7 +34,7 @@ class MainWindow(QMainWindow):
         self._peer_states: dict[int, PeerState] = {}
         self.closed = asyncio.Event()  # main.py waits for this
         self.setWindowTitle("P2P Video Conference")
-        self.resize(720, 480)
+        self.resize(760, 640)  # must fit on a small laptop
         self._pages = QStackedWidget()
         self.setCentralWidget(self._pages)
         for page in (
@@ -95,7 +98,7 @@ class MainWindow(QMainWindow):
         return page
 
     def _build_room(self) -> QWidget:
-        """Page 3: room details, participants, chat and Leave button."""
+        """Page 3: room details, videos, participants, chat and buttons."""
         page = QWidget()
         layout = QVBoxLayout(page)
         self._room_title = QLabel()
@@ -103,7 +106,11 @@ class MainWindow(QMainWindow):
         self._room_id = QLineEdit()
         self._room_id.setReadOnly(True)
         self._media_status = QLabel("Camera: Off | Microphone: Off")
+        self._videos = VideoGrid()
+        self._controller.camera.on_frame = self._videos.show_frame
         self._members = QListWidget()
+        self._camera_btn = QPushButton("Turn camera on")
+        self._camera_btn.clicked.connect(self._on_camera_clicked)
         self._leave_btn = QPushButton("Leave Meeting")
         self._leave_btn.clicked.connect(self._on_leave_clicked)
         middle = QWidget()  # participants on the left, chat on the right
@@ -116,10 +123,14 @@ class MainWindow(QMainWindow):
             QLabel("Room ID"),
             self._room_id,
             self._media_status,
-            middle,
-            self._leave_btn,
         ):
             layout.addWidget(widget)
+        layout.addWidget(self._videos, stretch=3)
+        layout.addWidget(middle, stretch=1)
+        buttons = QHBoxLayout()
+        buttons.addWidget(self._camera_btn)
+        buttons.addWidget(self._leave_btn)
+        layout.addLayout(buttons)
         return page
 
     def _build_chat(self) -> QWidget:
@@ -217,6 +228,40 @@ class MainWindow(QMainWindow):
                 room.title, room.room_id, self._controller.members, states)
         finally:
             self._set_join_form_enabled(True)
+
+    @asyncSlot()
+    async def _on_camera_clicked(self) -> None:
+        """Switch our camera on or off."""
+        camera = self._controller.camera
+        self._camera_btn.setEnabled(False)  # opening may take a few seconds
+        try:
+            if camera.is_on:
+                await camera.stop()
+            else:
+                self._camera_btn.setText("Starting camera...")
+                await camera.start()
+        except CameraError as error:
+            self._show_error("Camera error", str(error))
+        finally:
+            # Stay disabled if the user is leaving in the meantime.
+            self._camera_btn.setEnabled(self._leave_btn.isEnabled())
+            self._show_camera_state()
+
+    def _on_camera_error(self, message: str) -> None:
+        """React to a camera that failed while it was on, e.g. unplugged.
+
+        Args:
+            message: Text for the user.
+        """
+        self._show_camera_state()
+        self._show_error("Camera error", message)
+
+    def _show_camera_state(self) -> None:
+        """Update the status line and the button text."""
+        is_on = self._controller.camera.is_on
+        self._media_status.setText(
+            f"Camera: {'On' if is_on else 'Off'} | Microphone: Off")
+        self._camera_btn.setText(f"Turn camera {'off' if is_on else 'on'}")
 
     def _on_send_chat(self) -> None:
         """Run UC4 when the user presses 'Send' or Enter.
@@ -316,6 +361,7 @@ class MainWindow(QMainWindow):
         if answer != QMessageBox.StandardButton.Yes:
             return
         self._leave_btn.setEnabled(False)
+        self._camera_btn.setEnabled(False)
         self._leave_btn.setText("Leaving...")
         self._chat_input.setEnabled(False)
         self._chat_send.setEnabled(False)
@@ -340,12 +386,14 @@ class MainWindow(QMainWindow):
     def _go_home(self) -> None:
         """Reset the room page and both forms, then show the home page."""
         self._leave_btn.setEnabled(True)
+        self._camera_btn.setEnabled(True)
         self._leave_btn.setText("Leave Meeting")
         self._chat_input.setEnabled(True)
         self._chat_send.setEnabled(True)
         self._members_cache = []
         self._peer_states = {}
         self._members.clear()
+        self._videos.set_members([], None)
         self._on_create_cancel()
         self._on_join_cancel()
 
@@ -366,7 +414,7 @@ class MainWindow(QMainWindow):
         """
         self._room_title.setText(title)
         self._room_id.setText(room_id)
-        self._media_status.setText("Camera: Off | Microphone: Off")
+        self._show_camera_state()
         self._members_cache = list(members)
         self._peer_states = {s.member.sender_id: s for s in states}
         self._render_members()
@@ -443,6 +491,7 @@ class MainWindow(QMainWindow):
             if self._controller.local_member
             else None
         )
+        self._videos.set_members(self._members_cache, local_id)
         for m in self._members_cache:
             if m.sender_id == local_id:
                 label = f"{m.sender_id}. {m.name} (You)"
