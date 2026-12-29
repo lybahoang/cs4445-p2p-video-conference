@@ -9,3 +9,5 @@ aioice>=0.15        # async ICE, STUN candidate gathering, and UDP hole punching
 # camera capture and JPEG; "headless" because the normal package brings its own
 # copy of Qt, which can conflict with PyQt6
 opencv-python-headless>=4.9
+sounddevice>=0.4.6  # records from the microphone, plays on the speaker
+numpy>=1.26         # adds the voices of several people together

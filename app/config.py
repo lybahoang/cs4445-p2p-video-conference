@@ -39,6 +39,16 @@ CAMERA_MAX_FAILURES = 10      # failed reads in a row before we give up
 CAMERA_RETRY_PAUSE = 0.05     # seconds to wait after a failed read
 MEDIA_STATE_INTERVAL = 2      # seconds between two MEDIA_STATE packets
 
+# UC5: microphone. 20 ms of sound = 320 numbers = 640 bytes, so one piece fits
+# into one packet. That makes 50 packets per second for every other person.
+AUDIO_SAMPLE_RATE = 16000     # numbers per second, enough for clear speech
+AUDIO_PIECE_SAMPLES = 320     # 20 ms
+AUDIO_WAIT_PIECES = 3         # 60 ms in the queue before we start to play
+AUDIO_MAX_PIECES = 10         # more than this (200 ms) -> skip old sound
+MICROPHONE_TIMEOUT = 2        # seconds without data -> turn the microphone off
+AUDIO_CLOSE_TIMEOUT = 2       # seconds to wait for a sound driver that hangs
+AUDIO_METRICS_CSV_PATH = "audio_metrics.csv"
+
 
 def load_database_url() -> str:
     """Read the Firebase database URL from the environment or the .env file.

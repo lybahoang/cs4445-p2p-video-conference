@@ -24,6 +24,7 @@ async def run() -> None:
         await controller.leave_room()  # UC3 A2; also stops a join
         await signaling.close()
     finally:
+        controller.audio.export_metrics()  # UC5
         # Last, so that attempts stopped by leave_room() are included.
         peer_manager.export_metrics()
 

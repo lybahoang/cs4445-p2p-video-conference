@@ -9,6 +9,7 @@ from qasync import asyncSlot
 
 from app.models import Member, PeerState, PeerStatus
 from app.room.room_controller import AllConnectionsFailedError, RoomController
+from app.services.audio_service import MicrophoneError
 from app.services.camera_service import CameraError
 from app.signaling.signaling_client import (RoomFullError, RoomNotFoundError,
                                             SignalingError)
@@ -24,6 +25,8 @@ class MainWindow(QMainWindow):
         self._controller = controller
         self._controller.on_removed = self._on_removed
         self._controller.camera.on_error = self._on_camera_error
+        self._controller.audio.on_error = self._on_audio_error
+        self._controller.audio.on_change = self._render_members
         self._leave_dialog: QMessageBox | None = None
         self._members_cache: list[Member] = []
         self._peer_states: dict[int, PeerState] = {}
@@ -93,7 +96,7 @@ class MainWindow(QMainWindow):
         return page
 
     def _build_room(self) -> QWidget:
-        """Page 3: title, Room ID, videos, participants, Camera and Leave."""
+        """Page 3: title, Room ID, videos, participants and the buttons."""
         page = QWidget()
         layout = QVBoxLayout(page)
         self._room_title = QLabel()
@@ -107,6 +110,8 @@ class MainWindow(QMainWindow):
         self._members.setMaximumHeight(110)
         self._camera_btn = QPushButton("Turn camera on")
         self._camera_btn.clicked.connect(self._on_camera_clicked)
+        self._mic_btn = QPushButton("Turn microphone on")
+        self._mic_btn.clicked.connect(self._on_mic_clicked)
         self._leave_btn = QPushButton("Leave Meeting")
         self._leave_btn.clicked.connect(self._on_leave_clicked)
         for widget in (
@@ -120,6 +125,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._members)
         buttons = QHBoxLayout()
         buttons.addWidget(self._camera_btn)
+        buttons.addWidget(self._mic_btn)
         buttons.addWidget(self._leave_btn)
         layout.addLayout(buttons)
         return page
@@ -224,9 +230,47 @@ class MainWindow(QMainWindow):
     def _show_camera_state(self) -> None:
         """Update the status line and the button text."""
         is_on = self._controller.camera.is_on
-        self._media_status.setText(
-            f"Camera: {'On' if is_on else 'Off'} | Microphone: Off")
+        self._show_media_status()
         self._camera_btn.setText(f"Turn camera {'off' if is_on else 'on'}")
+
+    def _show_mic_state(self) -> None:
+        """Update the status line and the text of the microphone button."""
+        is_on = self._controller.audio.is_on
+        self._show_media_status()
+        self._mic_btn.setText(f"Turn microphone {'off' if is_on else 'on'}")
+
+    def _show_media_status(self) -> None:
+        """Show in one line whether our camera and microphone are on."""
+        camera = "On" if self._controller.camera.is_on else "Off"
+        microphone = "On" if self._controller.audio.is_on else "Off"
+        self._media_status.setText(
+            f"Camera: {camera} | Microphone: {microphone}")
+
+    @asyncSlot()
+    async def _on_mic_clicked(self) -> None:
+        """Turn our microphone on or off (UC5)."""
+        audio = self._controller.audio
+        self._mic_btn.setEnabled(False)  # no second click while it opens
+        try:
+            if audio.is_on:
+                await audio.stop()
+            else:
+                await audio.start()
+        except MicrophoneError as error:
+            self._show_error("Microphone error", str(error))  # E1
+        finally:
+            # same as the camera button: stay disabled if we are leaving
+            self._mic_btn.setEnabled(self._leave_btn.isEnabled())
+            self._show_mic_state()
+
+    def _on_audio_error(self, message: str) -> None:
+        """React to a microphone or speaker that doesn't work.
+
+        Args:
+            message: Text for the user.
+        """
+        self._show_mic_state()
+        self._show_error("Sound error", message)
 
     def _on_leave_clicked(self) -> None:
         """Ask for confirmation (UC3 steps 1-2).
@@ -256,6 +300,7 @@ class MainWindow(QMainWindow):
             return
         self._leave_btn.setEnabled(False)
         self._camera_btn.setEnabled(False)
+        self._mic_btn.setEnabled(False)
         self._leave_btn.setText("Leaving...")
         server_updated = await self._controller.leave_room()
         self._go_home()
@@ -279,6 +324,7 @@ class MainWindow(QMainWindow):
         """Reset the room page and both forms, then show the home page."""
         self._leave_btn.setEnabled(True)
         self._camera_btn.setEnabled(True)
+        self._mic_btn.setEnabled(True)
         self._leave_btn.setText("Leave Meeting")
         self._members_cache = []
         self._peer_states = {}
@@ -305,6 +351,7 @@ class MainWindow(QMainWindow):
         self._room_title.setText(title)
         self._room_id.setText(room_id)
         self._show_camera_state()
+        self._show_mic_state()
         self._members_cache = list(members)
         self._peer_states = {s.member.sender_id: s for s in states}
         self._render_members()
@@ -393,6 +440,8 @@ class MainWindow(QMainWindow):
                     label = f"{m.sender_id}. {m.name} — failed ({state.reason})"
                 else:
                     label = f"{m.sender_id}. {m.name} — {state.status.value}"
+            if m.sender_id in self._controller.audio.mic_on_ids:
+                label += ", mic on"
             self._members.addItem(label)
 
     def closeEvent(self, event) -> None:
